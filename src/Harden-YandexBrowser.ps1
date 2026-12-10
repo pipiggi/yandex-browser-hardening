@@ -9,7 +9,7 @@
     копию в %ProgramData%\YandexBrowserHardening\backups — откат через Restore.cmd.
 
 .PARAMETER CertMode
-    Ask (спросить), Constrained, Builtin или Distrust. См. README.
+    Ask (спросить), Constrained, Builtin или Distrust. См. HELP.md.
 
 .PARAMETER DryRun
     Показать, что будет сделано, ничего не меняя. Права администратора не нужны.
@@ -104,6 +104,9 @@ $groupsOn = @{}
 foreach ($p in $settings.PolicyGroups.PSObject.Properties) { $groupsOn[$p.Name] = [bool]$p.Value }
 
 $plan = @($policyDoc.policies | Where-Object { $groupsOn[[string]$_.group] })
+if ($groupsOn['google-search'] -and -not $SelfTest) {
+    Write-Note 'Политики поиска Google предназначены для управляемой расширенной редакции. В обычной версии выберите Google на browser://settings/searchEngines. Подробнее в Help.cmd.'
+}
 $removeNames = @()
 if ($groupsOn['yandex-id']) {
     # Яндекс: YandexDisableID уже включает SyncDisabled, вместе их ставить не нужно.
@@ -380,13 +383,14 @@ foreach ($caName in @('CADistrustedCertificates', 'CACertificatesWithConstraints
 foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\CurrentUser\Root')) {
     $found = @(Get-ChildItem -Path $store -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like '*Russian Trusted*' })
     if ($found.Count -gt 0) {
-        Write-Warn "Сертификат Минцифры установлен в системное хранилище $store. Проверьте цепочку доверия в браузере. Этому сертификату также могут доверять другие программы Windows. См. README, раздел «Системное хранилище»."
+        Write-Warn "Сертификат Минцифры установлен в системное хранилище $store. Проверьте цепочку доверия в браузере. Этому сертификату также могут доверять другие программы Windows. См. HELP.md, раздел «Системное хранилище»."
     }
 }
 
 # ---------------------------------------------------------------- 4. политики «только для домена»
 
-$domainOnly = @($plan | Where-Object { $_.domainOnly })
+# Для политик поиска требуется также расширенная редакция. Подсказка для обычной версии дана выше.
+$domainOnly = @($plan | Where-Object { $_.domainOnly -and $_.group -ne 'google-search' })
 $createMdm = $false
 $mdmNeededButMissing = $false
 if ($domainOnly.Count -gt 0 -and -not $managed) {

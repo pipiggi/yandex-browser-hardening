@@ -804,7 +804,7 @@ function Get-HardeningDrift($State) {
         return [pscustomobject]@{ Messages = @(); Mismatch = @(); Version = ''; Active = $false }
     }
     if ($State.Outcome -ne 'Applied' -or -not $State.ExpectedPolicies) {
-        $messages += 'Нет завершённого снимка политик версии 1.1. Проверьте Status.cmd и результат последнего применения Harden.cmd.'
+        $messages += 'Нет завершённого снимка со значениями применённых политик. Проверьте Status.cmd и результат последнего применения Harden.cmd.'
     } else {
         foreach ($entry in $State.ExpectedPolicies) {
             if (-not (Test-RegistryPolicy $entry.name $entry.type $entry.value)) { $mismatch += $entry.name }
@@ -819,7 +819,7 @@ function Get-HardeningDrift($State) {
     $install = Get-YandexInstallations | Sort-Object Version -Descending | Select-Object -First 1
     $version = [string]$install.Version
     if ($State.Outcome -eq 'Applied' -and $version -and $version -ne $State.BrowserVersion) {
-        $messages += "Версия браузера изменилась ($($State.BrowserVersion) → $version). Проверьте статус политик в browser://policy."
+        $messages += "Версия браузера изменилась ($($State.BrowserVersion) → $version). Проверьте статус политик в browser://policy. Порядок проверки — в HELP.md (Help.cmd)."
         if ($State.CertMode -eq 'Constrained') { $messages += 'Повторите SelfTest.cmd для ограничений НУЦ.' }
     }
     return [pscustomobject]@{ Messages = $messages; Mismatch = $mismatch; Version = $version; Active = $true }
