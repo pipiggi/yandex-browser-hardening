@@ -1,0 +1,10 @@
+{
+  "Clock": false,
+  "SearchBar": true,
+  "Tiles": false,
+  "AliceTools": false,
+  "PromptSuggestions": false,
+  "BrowserHints": false,
+  "Feed": false,
+  "AdBanner": false
+}

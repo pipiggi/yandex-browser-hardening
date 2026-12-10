@@ -76,7 +76,53 @@ try {
     Restore-HostsBlock $hostsBackup
     $restored = [IO.File]::ReadAllText($hostsFile)
     Assert ($restored.Contains('first.example') -and -not $restored.Contains('second.example') -and $restored.Contains('# user edit')) 'Repeated hosts rollback failed'
-    Write-Host 'PASS: certificates, registry types, update alerts, scoped and legacy rollback, hosts, state.'
+    . (Join-Path $repo 'src/YBH.NewTab.ps1')
+    $data = Join-Path $fixture 'User Data'
+    $profile = [IO.Directory]::CreateDirectory((Join-Path $data 'Default')).FullName
+    $prefsPath = Join-Path $profile 'Preferences'
+    $snapshot = Join-Path $profile $NewTabStateFile
+    $initial = '{"ya":{"ntp":{"ads_disabled":false,"clock":{"enabled":true}}},"other":{"Key":"A","key":"B","id":9876543210987654321,"sp":"  ","empty":[]}}'
+    [IO.File]::WriteAllText($prefsPath, $initial)
+    $engine = (Get-Process -Id $PID).Path
+    function Invoke-NewTabCase([string]$Mode, [int]$Code = 0, [string[]]$Extra = @()) {
+        # Windows PowerShell превращает stderr дочернего процесса в NativeCommandError.
+        # Ожидаемые отказы проверяются по коду выхода.
+        $ErrorActionPreference = 'Continue'
+        $out = & $engine -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'src/Set-YandexNewTab.ps1') -Mode $Mode -UserDataDir $data @Extra 2>&1
+        Assert ($LASTEXITCODE -eq $Code) "NewTab $Mode (expected exit $Code, got ${LASTEXITCODE}): $out"
+    }
+    $lock = [IO.File]::Open((Join-Path $data 'lockfile'), 'OpenOrCreate','ReadWrite','None')
+    try { Invoke-NewTabCase Clean 1 } finally { $lock.Dispose() }
+    Assert (([IO.File]::ReadAllText($prefsPath) -ceq $initial) -and -not [IO.File]::Exists($snapshot)) 'Busy profile modified'
+    Invoke-NewTabCase Clean
+    $values = Get-NewTabValues (Read-NewTabDocument $prefsPath)
+    Assert (@($values.Values | Where-Object { $_ -isnot [bool] -or $_ }).Count -eq 0) 'Clean left an element on'
+    $hash = (Get-FileHash $prefsPath).Hash
+    Invoke-NewTabCase Clean
+    Assert ($hash -eq (Get-FileHash $prefsPath).Hash) 'Repeated apply changed preferences'
+    Invoke-NewTabCase Search
+    $raw = [IO.File]::ReadAllText($prefsPath)
+    Assert ($raw.Contains('"ads_disabled":true') -and $raw.Contains('"smartbox":{"enabled":true}')) 'Search or ad inversion failed'
+    Assert ($raw.Contains('"Key":"A","key":"B","id":9876543210987654321,"sp":"  ","empty":[]')) 'Unrelated JSON changed'
+    [IO.File]::WriteAllText($prefsPath,$raw.Replace('"ads_disabled":true','"ads_disabled":false').Replace('"empty":[]','"empty":["later"]'))
+    Assert (@(Get-NewTabDrift $data).Count -eq 1) 'New tab drift was missed'
+    Invoke-NewTabCase Status 2
+    $custom = Join-Path $fixture 'custom.json'
+    $options = Get-Content -Raw -Encoding UTF8 (Join-Path $repo 'config/new-tab.json') | ConvertFrom-Json
+    $options.Tiles = $true
+    $options | ConvertTo-Json | Set-Content -Encoding UTF8 $custom
+    Invoke-NewTabCase Custom 0 @('-ConfigFile',$custom)
+    $values = Get-NewTabValues (Read-NewTabDocument $prefsPath)
+    Assert ($values.Tiles -and $values.SearchBar -and -not $values.AdBanner) 'Custom ignored selection'
+    $options.Tiles = 'false'
+    $options | ConvertTo-Json | Set-Content -Encoding UTF8 $custom
+    Invoke-NewTabCase Custom 1 @('-ConfigFile',$custom)
+    Assert (@(Get-NewTabDrift $data).Count -eq 0) 'Invalid config changed state'
+    Invoke-NewTabCase Restore
+    $values = Get-NewTabValues (Read-NewTabDocument $prefsPath)
+    Assert ($values.Clock -and $values.AdBanner -and $null -eq $values.Tiles -and -not [IO.File]::Exists($snapshot)) 'Scoped new tab restore failed'
+    Assert (([IO.File]::ReadAllText($prefsPath)).Contains('"empty":["later"]')) 'Restore lost subsequent edit'
+    Write-Host 'PASS: certificates, registry, update alerts, rollback, hosts, state and new tab profiles.'
 } finally {
     if ($regRoot -eq "HKCU:\Software\YBH-Test-$id") { Remove-Item -LiteralPath $regRoot -Recurse -Force }
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
