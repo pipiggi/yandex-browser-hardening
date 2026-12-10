@@ -52,10 +52,14 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ConfigDir) { $ConfigDir = Join-Path $RepoRoot 'config' }
-$ToolVersion = '1.0.0'
+$ToolVersion = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'VERSION')).Trim()
+if (@($DryRun, $Status, $SelfTest | Where-Object { $_ }).Count -gt 1 -or ($SelfTest -and $Unattended)) {
+    throw 'Выберите один режим из -DryRun, -Status и -SelfTest. Для -SelfTest нужны ответы пользователя.'
+}
 
 function Exit-Script([int]$Code = 0) {
-    if ($PauseAtEnd) { Write-Host ''; [void](Read-Host 'Нажмите Enter, чтобы закрыть окно') }
+    if ($script:changeLock) { $script:changeLock.ReleaseMutex(); $script:changeLock.Dispose() }
+    if ($PauseAtEnd -and -not $Unattended) { Write-Host ''; [void](Read-Host 'Нажмите Enter, чтобы закрыть окно') }
     exit $Code
 }
 
@@ -65,7 +69,6 @@ if (-not $DryRun -and -not $Status -and -not (Test-IsAdmin)) {
     Write-Host 'Нужны права администратора — перезапускаю с повышением прав...' -ForegroundColor Yellow
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
     foreach ($kv in $PSBoundParameters.GetEnumerator()) {
-        if ($kv.Key -eq 'PauseAtEnd') { continue }
         if ($kv.Value -is [System.Management.Automation.SwitchParameter]) {
             if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
         } else {
@@ -73,15 +76,16 @@ if (-not $DryRun -and -not $Status -and -not (Test-IsAdmin)) {
             $argList += ('"{0}"' -f $kv.Value)
         }
     }
-    $argList += '-PauseAtEnd'
     try {
-        Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -Verb RunAs | Out-Null
+        $child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -Verb RunAs -Wait -PassThru
     } catch {
         Write-Bad 'Не удалось получить права администратора. Запустите Harden.cmd правой кнопкой → «Запуск от имени администратора».'
         Exit-Script 1
     }
-    exit 0
+    exit $child.ExitCode
 }
+
+if (-not $DryRun -and -not $Status) { Enter-ChangeLock }
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -118,7 +122,7 @@ function Show-Status {
     foreach ($p in $plan) {
         $cur = Get-PolicyEntry $p.name
         if ($null -eq $cur) { $missing++; Write-Note ('{0,-40} не задана' -f $p.name) }
-        elseif (Test-PolicyMatches $p.type $cur $p.value) { $ok++ }
+        elseif (Test-RegistryPolicy $p.name $p.type $p.value) { $ok++ }
         else { $diff++; Write-Warn ('{0,-40} = {1} (ожидалось {2})' -f $p.name, (Format-PolicyValue $p.type $cur), $p.value) }
     }
     Write-Ok "Совпадает с конфигом: $ok, отличается: $diff, не задано: $missing"
@@ -126,12 +130,14 @@ function Show-Status {
     Write-Step 'Сертификаты НУЦ Минцифры'
     $constr = Get-PolicyEntry 'CACertificatesWithConstraints'
     $distr = Get-PolicyEntry 'CADistrustedCertificates'
-    if ($constr) {
+    if ($constr -and $distr) {
         $m = [regex]::Match([string]$constr, '"permitted_dns_names":\[([^\]]*)\]')
         $zonesText = if ($m.Success) { $m.Groups[1].Value } else { '?' }
-        Write-Ok "Режим Constrained, разрешённые зоны: $zonesText"
+        Write-Note "В реестре заданы обе политики УЦ. Зоны: $zonesText. Применение проверьте в browser://policy и SelfTest.cmd."
+    } elseif ($constr) {
+        Write-Warn 'Заданы ограничения без списка недоверенных корней. Режим Constrained не подтверждён.'
     } elseif ($distr) {
-        Write-Ok "Режим Distrust: недоверенных сертификатов — $(@($distr).Count)"
+        Write-Note "В реестре задан список недоверенных сертификатов — $(@($distr).Count)"
     } else {
         Write-Note 'Режим Builtin (как в Яндексе по умолчанию)'
     }
@@ -146,8 +152,12 @@ function Show-Status {
     $run = @(Get-YandexRunEntries)
     Write-Note "Записей автозапуска браузера в реестре: $($run.Count)"
     foreach ($t in @(Get-YandexBrowserTasks)) { Write-Note ('Задача {0}{1}: {2}, тип {3}' -f $t.TaskPath, $t.TaskName, $t.State, $t.Kind) }
-    $last = Get-LatestBackupDir
-    if ($last) { Write-Note "Последний бэкап: $last" }
+    $last = Get-LatestBackupDir -SkipRestored
+    if ($last) {
+        Write-Note "Последний бэкап: $last"
+        $check = Get-HardeningDrift (Read-JsonFile (Join-Path $last 'state.json'))
+        foreach ($message in $check.Messages) { Write-Warn $message }
+    }
 }
 
 if ($Status) {
@@ -159,9 +169,22 @@ if ($Status) {
 
 if ($SelfTest) {
     $orig = Get-PolicyEntry 'CACertificatesWithConstraints'
+    if (-not $orig -and (Get-PolicyEntry 'CADistrustedCertificates') -and (Test-KnownCaPolicy 'CADistrustedCertificates' $certSpecs)) {
+        Write-Note 'Проверьте, что обычный HTTPS-сайт открывается, затем откройте сайт, цепочку НУЦ которого вы проверили до применения режима.'
+        Write-Note ([string]$settings.RussianCA.TestUrl)
+        if (Read-YesNo -Question 'Обычный сайт открылся, а сайт НУЦ показал ошибку сертификата?' -Default $false) {
+            Write-Ok 'Выбранная цепочка НУЦ отклонена.'; Exit-Script 0
+        }
+        Write-Bad 'Запрет доверия НУЦ не подтверждён этой проверкой.'; Exit-Script 2
+    }
     if (-not $orig) {
         Write-Bad 'Режим Constrained не включён — проверять нечего. Сначала запустите Harden.cmd.'
         Exit-Script 1
+    }
+    if (-not (Test-KnownCaPolicy 'CACertificatesWithConstraints' $certSpecs) -or
+        -not (Test-KnownCaPolicy 'CADistrustedCertificates' $certSpecs) -or
+        -not (Get-PolicyEntry 'CADistrustedCertificates')) {
+        throw 'Для самопроверки нужны обе политики с сертификатами НУЦ из конфигурации.'
     }
     $url = [string]$settings.RussianCA.TestUrl
     Write-Host ''
@@ -170,26 +193,30 @@ if ($SelfTest) {
     Write-Host 'Браузер открывайте сами, обычным способом (не от администратора).'
     Write-Host ''
     Write-Host 'Шаг 1. Полностью закройте Яндекс Браузер, откройте снова и зайдите на этот адрес.'
-    $step1 = Read-YesNo -Question 'Сайт открылся без ошибки сертификата?' -Default $true
-    $testJson = [regex]::Replace([string]$orig, '"permitted_dns_names":\[[^\]]*\]', '"permitted_dns_names":["selftest.invalid"]')
-    Set-PolicyEntry -Name 'CACertificatesWithConstraints' -Type 'json' -Value $testJson
+    Write-Host 'В сведениях о сертификате проверьте, что цепочка ведёт к Russian Trusted CA.'
+    $step1 = Read-YesNo -Question 'Сайт открылся без ошибки и цепочка ведёт к НУЦ?' -Default $false
+    if (-not $step1) { Write-Warn 'Проверка не состоялась. Проверьте цепочку и TestUrl.'; Exit-Script 3 }
+    $anchors = ConvertFrom-Json -InputObject $orig
+    foreach ($anchor in $anchors) { $anchor.constraints.permitted_dns_names = @('selftest.invalid') }
+    $testJson = ConvertTo-Json -InputObject @($anchors) -Depth 6 -Compress
     $step2 = $false
     try {
         Write-Host ''
+        Set-PolicyEntry -Name 'CACertificatesWithConstraints' -Type 'json' -Value $testJson
         Write-Host 'Шаг 2. Я временно сузил разрешённые зоны до несуществующей «selftest.invalid».'
         Write-Host 'Снова полностью закройте браузер, откройте и зайдите на тот же адрес.'
-        $step2 = Read-YesNo -Question 'Теперь браузер показал ОШИБКУ сертификата?' -Default $true
+        $step2 = Read-YesNo -Question 'Теперь браузер показал ОШИБКУ сертификата?' -Default $false
     } finally {
         Set-PolicyEntry -Name 'CACertificatesWithConstraints' -Type 'json' -Value ([string]$orig)
         Write-Note 'Исходное значение политики восстановлено. Перезапустите браузер.'
     }
     Write-Host ''
     if ($step1 -and $step2) {
-        Write-Ok 'Работает: сертификаты НУЦ принимаются только в разрешённых зонах.'
+        Write-Ok 'Для выбранного сайта браузер принял исходную цепочку и отклонил её после сужения зон.'
         Exit-Script 0
     } elseif ($step1 -and -not $step2) {
         Write-Bad 'Ограничение не действует: браузер доверяет НУЦ каким-то другим путём.'
-        Write-Note 'Проверьте, не установлен ли Russian Trusted Root/Sub CA в системное хранилище, и запустите Harden.cmd с режимом Distrust или Builtin.'
+        Write-Note 'Проверьте цепочку в просмотрщике сертификатов, системные корни и состояние обеих политик в browser://policy.'
         Exit-Script 2
     } else {
         Write-Bad 'Сайт с сертификатом НУЦ не открывается даже в разрешённой зоне.'
@@ -229,8 +256,8 @@ if ($primary -and $primary.DllPath) {
         Write-Warn "Проверка не удалась: $($_.Exception.Message)"
         $supported = $null
     }
-    if ($supported -and -not $supported.Contains('BlockThirdPartyCookies')) {
-        Write-Warn 'Не нашёл в browser.dll даже базовых политик — проверка неубедительна, считаю что поддерживаются все.'
+    if ($null -ne $supported -and -not $supported.Contains('BlockThirdPartyCookies')) {
+        Write-Warn 'Не нашёл в browser.dll даже базовых политик — проверка неубедительна, поддержку определить не удалось.'
         $supported = $null
     }
     if ($supported) {
@@ -253,23 +280,26 @@ try {
     Exit-Script 1
 }
 
+$explicitCertMode = $CertMode -ne 'Ask'
 $modeMap = @('Constrained', 'Builtin', 'Distrust')
 if ($CertMode -eq 'Ask') {
     $def = [array]::IndexOf($modeMap, [string]$settings.RussianCA.DefaultMode) + 1
-    if ($def -lt 1) { $def = 1 }
+    if ($def -lt 1) { throw 'Неизвестный RussianCA.DefaultMode в настройках.' }
     $zones = ($permitted | ForEach-Object { '.' + $_ }) -join ' '
     $options = @(
-        "Ограничить: доверять сертификатам НУЦ только для $zones (рекомендуется)",
+        "Ограничить: доверять сертификатам НУЦ только для $zones (экспериментально, нужна самопроверка)",
         'Оставить как в Яндексе: доверие НУЦ без ограничения по доменам, с проверкой Certificate Transparency',
-        'Запретить: не доверять сертификатам НУЦ совсем (сайты на них перестанут открываться)'
+        'Запретить через список недоверенных корней (проверьте результат в SelfTest.cmd)'
     )
     $CertMode = $modeMap[(Read-Choice -Title 'Как поступить с сертификатами НУЦ Минцифры?' -Options $options -Default $def -Unattended:$Unattended) - 1]
 }
 
 function Resolve-Fallback([string]$Reason) {
+    if ($explicitCertMode) { throw $Reason }
     Write-Warn $Reason
     $fb = [string]$settings.RussianCA.FallbackMode
-    if ($fb -ne 'Distrust') { $fb = 'Builtin' }
+    if ($fb -eq 'Abort') { throw 'Ограничение НУЦ не подготовлено. Выберите другой режим явно.' }
+    if ($fb -notin @('Builtin', 'Distrust')) { throw 'Некорректное значение RussianCA.FallbackMode.' }
     if (-not $Unattended) {
         $useDistrust = Read-YesNo -Question 'Вместо ограничения запретить сертификаты НУЦ полностью? (нет = оставить как в Яндексе)' -Default ($fb -eq 'Distrust')
         if ($useDistrust) { $fb = 'Distrust' } else { $fb = 'Builtin' }
@@ -279,22 +309,26 @@ function Resolve-Fallback([string]$Reason) {
 
 if ($CertMode -ne 'Builtin') {
     if ($primary -and $primary.Version -and $primary.Version -lt $Script:YBH.MinCertPolicyVer) {
+        if ($explicitCertMode -or $settings.RussianCA.FallbackMode -eq 'Abort') { throw "Для режима $CertMode требуется версия $($Script:YBH.MinCertPolicyVer) или новее." }
         Write-Warn "Политики сертификатов работают с версии $($Script:YBH.MinCertPolicyVer), у вас $($primary.Version). Обновите браузер и запустите скрипт снова."
         $CertMode = 'Builtin'
     } elseif ($supported -and -not $supported.Contains('CADistrustedCertificates')) {
+        if ($explicitCertMode -or $settings.RussianCA.FallbackMode -eq 'Abort') { throw 'Сборка не поддерживает CADistrustedCertificates.' }
         Write-Warn 'Сборка не знает политику CADistrustedCertificates — встроенное доверие НУЦ не отключить.'
         $CertMode = 'Builtin'
     }
 }
-if ($CertMode -eq 'Constrained' -and $supported -and -not $supported.Contains('CACertificatesWithConstraints')) {
-    $CertMode = Resolve-Fallback 'Сборка не знает политику CACertificatesWithConstraints — ограничить НУЦ по доменам не получится.'
+if ($CertMode -eq 'Constrained' -and $permitted.Count -eq 0) { throw 'Для Constrained нужна хотя бы одна разрешённая зона.' }
+if ($CertMode -eq 'Constrained' -and (-not $supported -or -not $supported.Contains('CACertificatesWithConstraints'))) {
+    $CertMode = Resolve-Fallback 'Не удалось подтвердить наличие в сборке политики CACertificatesWithConstraints — ограничить НУЦ по доменам не получится.'
 }
 
 $rootCert = $null
 $subCerts = @()
 if ($CertMode -ne 'Builtin') {
     foreach ($spec in $certSpecs) {
-        $c = Get-NucCertificate -Spec $spec -SearchDirs $certDirs -NoDownload:$Offline
+        if ($CertMode -eq 'Distrust' -and $spec.role -ne 'root') { continue }
+        $c = Get-NucCertificate -Spec $spec -SearchDirs $certDirs -NoDownload:$Offline -SkipCache:$DryRun
         if (-not $c) { Write-Warn "Не удалось получить «$($spec.name)» с совпадающим отпечатком"; continue }
         $until = $c.NotAfter.ToString('dd.MM.yyyy')
         if ($spec.role -eq 'root') {
@@ -308,6 +342,7 @@ if ($CertMode -ne 'Builtin') {
         }
     }
     if (-not $rootCert) {
+        if ($explicitCertMode -or $CertMode -eq 'Distrust' -or $settings.RussianCA.FallbackMode -eq 'Abort') { throw 'Не удалось получить корневой сертификат НУЦ с заданным отпечатком.' }
         Write-Bad 'Нет корневого сертификата — без него встроенное доверие не отключить. Оставляю режим Builtin.'
         $CertMode = 'Builtin'
     } elseif ($CertMode -eq 'Constrained' -and $subCerts.Count -eq 0) {
@@ -325,10 +360,9 @@ switch ($CertMode) {
         Write-Ok ("Режим: Constrained. Зоны: " + (($permitted | ForEach-Object { '.' + $_ }) -join ' '))
     }
     'Distrust' {
-        $all = @($rootCert) + $subCerts
-        $certPolicies += [pscustomobject]@{ name = 'CADistrustedCertificates'; type = 'list'; value = @($all | ForEach-Object { [Convert]::ToBase64String($_.RawData) }) }
+        $certPolicies += [pscustomobject]@{ name = 'CADistrustedCertificates'; type = 'list'; value = @([Convert]::ToBase64String($rootCert.RawData)) }
         $removeNames += 'CACertificatesWithConstraints'
-        Write-Ok 'Режим: Distrust. Сертификаты НУЦ будут отклоняться.'
+        Write-Ok 'Режим: Distrust. Корень НУЦ добавляется в список недоверенных. Эффект проверьте через SelfTest.cmd.'
     }
     default {
         $removeNames += @('CADistrustedCertificates', 'CACertificatesWithConstraints')
@@ -336,10 +370,17 @@ switch ($CertMode) {
     }
 }
 
+foreach ($caName in @('CADistrustedCertificates', 'CACertificatesWithConstraints')) {
+    if (Test-KnownCaPolicy $caName $certSpecs) { continue }
+    if ($CertMode -ne 'Builtin') { throw "В $caName есть сторонние или неизвестные записи. Изменения не применены." }
+    $removeNames = @($removeNames | Where-Object { $_ -ne $caName })
+    Write-Warn "Существующая политика $caName содержит сторонние записи и будет сохранена целиком."
+}
+
 foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\CurrentUser\Root')) {
     $found = @(Get-ChildItem -Path $store -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like '*Russian Trusted*' })
     if ($found.Count -gt 0) {
-        Write-Warn "Сертификат Минцифры установлен в системное хранилище $store. Для Яндекс Браузера скрипт это перекроет, но остальные программы Windows доверяют ему без ограничений. См. README, раздел «Системное хранилище»."
+        Write-Warn "Сертификат Минцифры установлен в системное хранилище $store. Проверьте цепочку доверия в браузере. Этому сертификату также могут доверять другие программы Windows. См. README, раздел «Системное хранилище»."
     }
 }
 
@@ -417,8 +458,8 @@ if (-not $Unattended) {
 # ---------------------------------------------------------------- 6. бэкап
 
 Write-Step 'Резервная копия'
-$backupDir = Join-Path $Script:YBH.BackupRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
-New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+$backupDir = Join-Path $Script:YBH.BackupRoot ((Get-Date -Format 'yyyyMMdd-HHmmss-fffffff') + '-' + [guid]::NewGuid().ToString('N'))
+foreach ($dir in @($Script:YBH.DataRoot, $Script:YBH.BackupRoot, $backupDir)) { New-BackupDirectory $dir }
 try { Start-Transcript -Path (Join-Path $backupDir 'harden.log') | Out-Null } catch { }
 
 $state = [ordered]@{
@@ -427,6 +468,10 @@ $state = [ordered]@{
     Created           = (Get-Date).ToString('s')
     Computer          = $env:COMPUTERNAME
     CertMode          = $CertMode
+    Outcome           = 'Applying'
+    BrowserVersion    = [string]$primary.Version
+    ExpectedPolicies  = @(($plan + $certPolicies) | Select-Object name, type, value)
+    RemovedPolicies   = @($removeNames)
     PolicyKeyExisted  = $false
     FakeMdmCreated    = $false
     HostsModified     = $false
@@ -434,6 +479,7 @@ $state = [ordered]@{
     TasksDisabled     = @()
 }
 $state.PolicyKeyExisted = Export-PolicyKey (Join-Path $backupDir 'policies.reg')
+if ($state.PolicyKeyExisted) { $state.PolicyHash = (Get-FileHash -LiteralPath (Join-Path $backupDir 'policies.reg')).Hash }
 $hostsPath = Get-HostsPath
 if (Test-Path -LiteralPath $hostsPath) { Copy-Item -LiteralPath $hostsPath -Destination (Join-Path $backupDir 'hosts.bak') -Force }
 Save-State $state $backupDir
@@ -445,7 +491,7 @@ $errors = 0
 
 Write-Step 'Записываю политики'
 $written = 0
-foreach ($p in (@($plan) + @($certPolicies))) {
+foreach ($p in $plan) {
     try {
         Set-PolicyEntry -Name $p.name -Type $p.type -Value $p.value
         $written++
@@ -453,6 +499,16 @@ foreach ($p in (@($plan) + @($certPolicies))) {
         $errors++
         Write-Bad "$($p.name): $($_.Exception.Message)"
     }
+}
+try {
+    foreach ($p in $certPolicies) {
+        Set-PolicyEntry -Name $p.name -Type $p.type -Value $p.value
+        if (-not (Test-RegistryPolicy $p.name $p.type $p.value)) { throw "Не удалось проверить запись $($p.name)." }
+        $written++
+    }
+} catch {
+    $errors++
+    Write-Bad "Ошибка политик сертификатов: $($_.Exception.Message)"
 }
 foreach ($n in $removeNames) {
     try { if (Remove-PolicyEntry -Name $n) { Write-Note "Удалена политика $n" } } catch { $errors++; Write-Bad "$n`: $($_.Exception.Message)" }
@@ -478,15 +534,17 @@ if ($runEntries.Count -gt 0 -or $tasksToDisable.Count -gt 0) {
     Write-Step 'Автозапуск браузера'
     foreach ($r in $runEntries) {
         try {
-            Remove-ItemProperty -LiteralPath $r.Path -Name $r.Name -ErrorAction Stop
             $state.RunEntriesRemoved += $r
+            Save-State $state $backupDir
+            Remove-ItemProperty -LiteralPath $r.Path -Name $r.Name -ErrorAction Stop
             Write-Ok "Удалена запись $($r.Name)"
         } catch { $errors++; Write-Bad "$($r.Name): $($_.Exception.Message)" }
     }
     foreach ($t in $tasksToDisable) {
         try {
-            Disable-ScheduledTask -TaskPath $t.TaskPath -TaskName $t.TaskName -ErrorAction Stop | Out-Null
             $state.TasksDisabled += [pscustomobject]@{ TaskPath = $t.TaskPath; TaskName = $t.TaskName }
+            Save-State $state $backupDir
+            Disable-ScheduledTask -TaskPath $t.TaskPath -TaskName $t.TaskName -ErrorAction Stop | Out-Null
             Write-Ok "Отключена задача $($t.TaskName)"
         } catch { $errors++; Write-Bad "$($t.TaskName): $($_.Exception.Message)" }
     }
@@ -498,9 +556,9 @@ if ($runEntries.Count -gt 0 -or $tasksToDisable.Count -gt 0) {
 if ($doHosts -and $hostsDomains.Count -gt 0) {
     Write-Step 'Файл hosts'
     try {
-        Set-HostsBlock -Domains $hostsDomains
         $state.HostsModified = $true
         Save-State $state $backupDir
+        Set-HostsBlock -Domains $hostsDomains
         Write-Ok "Заблокировано доменов: $($hostsDomains.Count)"
     } catch {
         $errors++
@@ -508,6 +566,7 @@ if ($doHosts -and $hostsDomains.Count -gt 0) {
     }
 }
 
+$state.Outcome = if ($errors) { 'Partial' } else { 'Applied' }
 Save-State $state $backupDir
 
 # ---------------------------------------------------------------- 11. итог
@@ -517,7 +576,7 @@ if ($errors -gt 0) { Write-Warn "Ошибок: $errors — подробност�
 
 if ($mdmNeededButMissing) {
     Write-Host ''
-    Write-Host '  Вне домена браузер проигнорирует эти политики. Выключите вручную:' -ForegroundColor Yellow
+    Write-Host '  Для этих политик проверьте browser://policy. При игнорировании используйте настройки браузера:' -ForegroundColor Yellow
     foreach ($p in $domainOnly) {
         if ($p.uiHint) { Write-Host "   • $($p.uiHint)" -ForegroundColor Yellow }
     }
@@ -527,9 +586,10 @@ Write-Host ''
 Write-Host '  Дальше:' -ForegroundColor White
 Write-Host '   1. Полностью закройте Яндекс Браузер (и значок в трее) и откройте снова.'
 Write-Host '   2. Откройте browser://policy — там должны быть политики со статусом «OK».'
-if ($CertMode -eq 'Constrained') {
-    Write-Host '   3. Запустите SelfTest.cmd — он проверит, что ограничение сертификатов НУЦ работает.'
+if ($CertMode -ne 'Builtin') {
+    Write-Host '   3. Запустите SelfTest.cmd и проверьте выбранный режим НУЦ на реальном сайте.'
 }
+Write-Host '   Watch.cmd включает уведомления о смене версии браузера и расхождениях политик.'
 Write-Host "   Откат всех изменений: Restore.cmd (бэкап: $backupDir)"
 
 try { Stop-Transcript | Out-Null } catch { }

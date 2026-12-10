@@ -10,6 +10,8 @@
 |---|---|---|---|---|
 | `StatisticsReporting` | `0` | Запрет отправки статистики использования в Яндекс | док. Яндекса | да |
 | `CrashesReporting` | `0` | Запрет отправки отчётов о сбоях в Яндекс | док. Яндекса | да |
+| `YandexUserFeedbackMode` | `0` | Отключить встроенную форму обратной связи с диагностическими данными и снимком экрана | док. Яндекса |  |
+| `SafeBrowsingExtendedReportingEnabled` | `0` | Запрет расширенных отчётов о безопасности | док. Яндекса |  |
 | `MetricsReportingEnabled` | `0` | Запрет метрик Chromium | Chromium |  |
 | `UrlKeyedAnonymizedDataCollectionEnabled` | `0` | Запрет сбора посещённых URL для «анонимной» аналитики | Chromium |  |
 | `CloudReportingEnabled` | `0` | Запрет облачной отчётности о браузере | список Яндекса |  |
@@ -74,7 +76,6 @@
 |---|---|---|---|---|
 | `YandexDisableSafeBrowsingLookup` | `1` | Запрет онлайн-проверок подозрительных ссылок на серверах Яндекса (локальные списки угроз остаются) | док. Яндекса | да |
 | `YandexPhishingProtection` | `0` | Антифишинг банковских карт (отправляет адрес страницы оплаты и первые цифры карты) | док. Яндекса |  |
-| `SafeBrowsingExtendedReportingEnabled` | `0` | Запрет расширенных отчётов о безопасности | список Яндекса |  |
 | `SafeBrowsingProtectionLevel` | `1` | Стандартная защита по локальным спискам (без расширенного режима) | список Яндекса |  |
 
 ## Приватность Chromium (`chromium-privacy`)
@@ -106,6 +107,14 @@
 | `HttpsOnlyMode` | `force_enabled` | Только HTTPS: предупреждение перед открытием HTTP-сайта | список Яндекса |  |
 | `HttpsUpgradesEnabled` | `1` | Автоматически переключать сайты на HTTPS | список Яндекса |  |
 
+## Стартовая страница (`start-page`)
+
+| Политика | Значение | Что делает | Источник | Домен |
+|---|---|---|---|---|
+| `HomepageLocation` | `about:blank` | Пустая домашняя страница | док. Яндекса | да |
+| `NewTabPageLocation` | `about:blank` | Пустая страница в новой вкладке и новом окне | док. Яндекса | да |
+| `RestoreOnStartup` | `5` | При обычном запуске открыть новую вкладку | док. Яндекса | да |
+
 ## Разрешения сайтов (`permissions`)
 
 | Политика | Значение | Что делает | Источник | Домен |
@@ -127,4 +136,4 @@
 |---|---|---|
 | `CADistrustedCertificates` | Constrained | корневой Russian Trusted Root CA — отключает встроенное доверие Яндекса |
 | `CACertificatesWithConstraints` | Constrained | Russian Trusted Sub CA 2022 и 2024 с `permitted_dns_names` из настроек |
-| `CADistrustedCertificates` | Distrust | корневой и выпускающие сертификаты НУЦ |
+| `CADistrustedCertificates` | Distrust | корневой сертификат НУЦ. Проверьте фактическое поведение через SelfTest.cmd |

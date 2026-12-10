@@ -62,6 +62,15 @@ function Test-IsAdmin {
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Enter-ChangeLock {
+    $script:changeLock = [Threading.Mutex]::new($false, 'Global\YandexBrowserHardening-Change')
+    try {
+        if (-not $script:changeLock.WaitOne(0)) { throw 'Уже выполняется применение настроек, откат или самопроверка.' }
+    } catch [Threading.AbandonedMutexException] {
+        Write-Warn 'Предыдущий процесс завершился до конца операции. Проверьте последнюю резервную копию.'
+    }
+}
+
 function Read-JsonFile([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { throw "Не найден файл: $Path" }
     $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
@@ -173,6 +182,11 @@ public static class YbhBinaryScan
                 if (found.Count == wanted.Count) break;
             }
         }
+        if (tlen >= minLen && tlen <= maxLen)
+        {
+            string last = new string(token, 0, tlen);
+            if (wanted.Contains(last)) found.Add(last);
+        }
         string[] result = new string[found.Count];
         found.CopyTo(result);
         return result;
@@ -215,7 +229,7 @@ function ConvertTo-X509([byte[]]$Bytes) {
 # в ProgramData), затем скачивает. Всегда сверяет SHA-256 отпечаток с конфигом,
 # поэтому источник загрузки (даже http) не влияет на безопасность.
 function Get-NucCertificate {
-    param($Spec, [string[]]$SearchDirs, [switch]$NoDownload)
+    param($Spec, [string[]]$SearchDirs, [switch]$NoDownload, [switch]$SkipCache)
     $want = ($Spec.sha256 -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
 
     foreach ($dir in $SearchDirs) {
@@ -236,26 +250,28 @@ function Get-NucCertificate {
     try {
         foreach ($url in @($Spec.urls)) {
             if (-not $url) { continue }
-            $tmp = [System.IO.Path]::GetTempFileName()
             try {
-                Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30 -OutFile $tmp -ErrorAction Stop
-                $c = ConvertTo-X509 ([System.IO.File]::ReadAllBytes($tmp))
+                $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+                $c = ConvertTo-X509 ($response.RawContentStream.ToArray())
                 $got = Get-Sha256Hex $c.RawData
                 if ($got -ne $want) {
                     Write-Warn "Отпечаток не совпал ($url): $(Format-Fingerprint $got). Файл отброшен."
                     continue
                 }
+                if ($SkipCache) { return $c }
                 try {
                     if (-not (Test-Path -LiteralPath $Script:YBH.CertCache)) {
-                        New-Item -ItemType Directory -Path $Script:YBH.CertCache -Force | Out-Null
+                        New-BackupDirectory $Script:YBH.DataRoot
+                        New-BackupDirectory $Script:YBH.CertCache
                     }
-                    [System.IO.File]::WriteAllBytes((Join-Path $Script:YBH.CertCache $Spec.file), $c.RawData)
+                    Assert-BackupPathTrusted $Script:YBH.CertCache
+                    $cachePath = Join-Path $Script:YBH.CertCache ([IO.Path]::GetFileName([string]$Spec.file))
+                    $file = [IO.File]::Open($cachePath, 'CreateNew', 'Write', 'None')
+                    try { $bytes = $c.RawData; $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
                 } catch { Write-Note "Не удалось сохранить сертификат в кеш: $($_.Exception.Message)" }
                 return $c
             } catch {
                 Write-Note "Не удалось скачать $url — $($_.Exception.Message)"
-            } finally {
-                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
         }
     } finally {
@@ -340,7 +356,9 @@ function Set-PolicyEntry {
 
     # Политику-список Chromium читает из подраздела, остальные — из значения.
     # Удаляем обе формы, чтобы не осталось конфликтующей записи.
-    Remove-ItemProperty -LiteralPath $key -Name $Name -ErrorAction SilentlyContinue
+    if ($Type -eq 'list' -and (Get-Item -LiteralPath $key).GetValueNames() -contains $Name) {
+        Remove-ItemProperty -LiteralPath $key -Name $Name -ErrorAction Stop
+    }
     $sub = Join-Path $key $Name
     if (Test-Path -LiteralPath $sub) { Remove-Item -LiteralPath $sub -Recurse -Force }
 
@@ -374,7 +392,7 @@ function Remove-PolicyEntry {
     $hasSub = Test-Path -LiteralPath $sub
     if (-not ($hasValue -or $hasSub)) { return $false }
     if ($DryRun) { Write-Note "[dry-run] удалить $Name"; return $true }
-    if ($hasValue) { Remove-ItemProperty -LiteralPath $key -Name $Name -ErrorAction SilentlyContinue }
+    if ($hasValue) { Remove-ItemProperty -LiteralPath $key -Name $Name -ErrorAction Stop }
     if ($hasSub) { Remove-Item -LiteralPath $sub -Recurse -Force }
     return $true
 }
@@ -393,13 +411,56 @@ function Get-PolicyEntry([string]$Name) {
     return $null
 }
 
-function Test-PolicyMatches([string]$Type, $Current, $Wanted) {
-    if ($null -eq $Current) { return $false }
-    switch ($Type) {
-        'dword' { try { return ([int64]$Current -eq [int64]$Wanted) } catch { return $false } }
-        'list'  { return ((@($Current) -join "`n") -eq (@($Wanted) -join "`n")) }
-        default { return ([string]$Current -eq [string]$Wanted) }
+# Сохраняем чужие списки УЦ, в том числе записи с неизвестной формой хранения.
+function Test-KnownCaPolicy([string]$Name, $Specs) {
+    $key = Get-Item -LiteralPath $Script:YBH.PolicyKey -ErrorAction SilentlyContinue
+    if (-not $key) { return $true }
+    $sub = Get-Item -LiteralPath (Join-Path $Script:YBH.PolicyKey $Name) -ErrorAction SilentlyContinue
+    $scalar = $key.GetValueNames() -contains $Name
+    if (-not $sub -and -not $scalar) { return $true }
+    try {
+        if ($Name -eq 'CADistrustedCertificates') {
+            if (-not $sub -or $scalar -or $sub.SubKeyCount) { return $false }
+            $certificates = foreach ($entry in $sub.GetValueNames()) {
+                if ($entry -notmatch '^[1-9][0-9]*$' -or $sub.GetValueKind($entry) -ne 'String') { return $false }
+                $sub.GetValue($entry)
+            }
+        } else {
+            if ($sub -or $key.GetValueKind($Name) -ne 'String') { return $false }
+            $raw = $key.GetValue($Name)
+            if (-not $raw.TrimStart().StartsWith('[')) { return $false }
+            $certificates = foreach ($anchor in (ConvertFrom-Json -InputObject $raw -ErrorAction Stop)) {
+                if (-not $anchor.constraints.permitted_dns_names) { return $false }
+                $anchor.certificate
+            }
+        }
+        if (-not $certificates) { return $false }
+        $known = @($Specs | ForEach-Object { $_.sha256 -replace ':', '' })
+        foreach ($encoded in $certificates) {
+            if ($known -notcontains (Get-Sha256Hex ([Convert]::FromBase64String($encoded)))) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Test-RegistryPolicy([string]$Name, [string]$Type, $Wanted) {
+    $key = Get-Item -LiteralPath $Script:YBH.PolicyKey -ErrorAction SilentlyContinue
+    if (-not $key) { return $false }
+    $hasValue = $key.GetValueNames() -contains $Name
+    $hasSub = $key.GetSubKeyNames() -contains $Name
+    if ($Type -eq 'list') {
+        if ($hasValue -or -not $hasSub) { return $false }
+        $sub = Get-Item -LiteralPath (Join-Path $Script:YBH.PolicyKey $Name)
+        if ($sub.ValueCount -ne @($Wanted).Count -or $sub.SubKeyCount) { return $false }
+        for ($i = 0; $i -lt @($Wanted).Count; $i++) {
+            $number = [string]($i + 1)
+            if ($sub.GetValueNames() -notcontains $number -or $sub.GetValueKind($number) -ne 'String' -or $sub.GetValue($number) -cne @($Wanted)[$i]) { return $false }
+        }
+        return $true
     }
+    $kind = if ($Type -eq 'dword') { 'DWord' } else { 'String' }
+    if (-not $hasValue -or $hasSub -or $key.GetValueKind($Name) -ne $kind) { return $false }
+    return $key.GetValue($Name) -ceq $Wanted
 }
 
 function Export-PolicyKey([string]$File) {
@@ -469,8 +530,9 @@ function Get-YandexRunEntries {
         $key = Get-Item -LiteralPath $path
         $props = (Get-ItemProperty -LiteralPath $path).PSObject.Properties | Where-Object { $skip -notcontains $_.Name }
         foreach ($p in $props) {
-            $data = [string]$p.Value
-            if ($data -match $Script:YBH.BrowserExeRegex) {
+            $data = [string]$key.GetValue($p.Name, $null, 'DoNotExpandEnvironmentNames')
+            if ($data -match '^\s*(?:"(?<exe>[^"]+)"|(?<exe>[^"]+?\.exe))(?=\s|$)' -and
+                $Matches['exe'] -match ($Script:YBH.BrowserExeRegex + '$')) {
                 $result += [pscustomobject]@{
                     Path = $path
                     Name = $p.Name
@@ -491,12 +553,12 @@ function Get-YandexBrowserTasks {
         # У COM-действий нет свойства Execute — для них [string]$null даёт пустую строку.
         $acts = @($t.Actions | Where-Object { [string]$_.Execute -match '(?i)yandex' })
         if ($acts.Count -eq 0) { continue }
-        $kind = 'other'
-        foreach ($a in $acts) {
+        $kind = 'browser'
+        foreach ($a in $t.Actions) {
             $exe = [string]$a.Execute
             $arg = [string]$a.Arguments
             if ($exe -match '(?i)update|setup|install' -or $arg -match '(?i)update|setup|install') { $kind = 'update'; break }
-            if ($exe -match '(?i)\\browser\.exe"?$') { $kind = 'browser' }
+            if ($exe.Trim('"') -notmatch ($Script:YBH.BrowserExeRegex + '$')) { $kind = 'other' }
         }
         $result += [pscustomobject]@{
             TaskPath = $t.TaskPath
@@ -513,18 +575,47 @@ function Get-YandexBrowserTasks {
 
 function Get-HostsPath { return (Join-Path ([string]$env:SystemRoot) 'System32\drivers\etc\hosts') }
 
-function Get-AnsiEncoding {
-    try {
-        return [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
-    } catch {
-        return (New-Object System.Text.UTF8Encoding($false))
+function Get-HostsEncoding([string]$Path) {
+    # Байты файла без BOM переносим 1:1. Все добавляемые строки состоят из ASCII.
+    if ([IO.File]::Exists($Path)) {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        foreach ($enc in @([Text.Encoding]::UTF32, [Text.Encoding]::UTF8, [Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode)) {
+            $bom = $enc.GetPreamble()
+            if ($bytes.Length -ge $bom.Length -and [BitConverter]::ToString($bytes, 0, $bom.Length) -eq [BitConverter]::ToString($bom)) { return $enc }
+        }
     }
+    return [Text.Encoding]::GetEncoding(28591)
+}
+
+function Get-MarkerBlock([string]$Text) {
+    $b = [regex]::Escape($Script:YBH.HostsMarkerBegin)
+    $e = [regex]::Escape($Script:YBH.HostsMarkerEnd)
+    $begins = [regex]::Matches($Text, "(?m)^[ \t]*$b[ \t]*\r?$")
+    $ends = [regex]::Matches($Text, "(?m)^[ \t]*$e[ \t]*\r?$")
+    if ($begins.Count -eq 0 -and $ends.Count -eq 0) { return '' }
+    if ($begins.Count -ne 1 -or $ends.Count -ne 1 -or $begins[0].Index -ge $ends[0].Index) { throw 'Повреждены маркеры блока в hosts.' }
+    return [regex]::Match($Text, "(?ms)^[ \t]*$b[ \t]*\r?\n.*?^[ \t]*$e[ \t]*(?:\r?\n|$)").Value
 }
 
 function Remove-MarkerBlock([string]$Text) {
-    $b = [regex]::Escape($Script:YBH.HostsMarkerBegin)
-    $e = [regex]::Escape($Script:YBH.HostsMarkerEnd)
-    return [regex]::Replace($Text, "(?ms)^[ \t]*$b.*?$e[^\r\n]*(\r?\n)?", '')
+    $block = Get-MarkerBlock $Text
+    if ($block) { return $Text.Replace($block, '') }
+    return $Text
+}
+
+function Restore-HostsBlock([string]$Backup) {
+    $path = Get-HostsPath
+    $before = ''
+    if ([IO.File]::Exists($Backup)) { $before = [IO.File]::ReadAllText($Backup, (Get-HostsEncoding $Backup)) }
+    $oldBlock = Get-MarkerBlock $before
+    $current = ''
+    if ([IO.File]::Exists($path)) { $current = [IO.File]::ReadAllText($path, (Get-HostsEncoding $path)) }
+    $block = Get-MarkerBlock $current
+    if ($block) { $next = $current.Replace($block, $oldBlock) }
+    elseif ($oldBlock) { $next = $current.TrimEnd([char]13, [char]10) + [Environment]::NewLine + $oldBlock }
+    else { return }
+    if (-not $oldBlock -and $next -ceq ($before + [Environment]::NewLine)) { $next = $before }
+    if ($next -cne $current) { Write-HostsFile $next; & ipconfig.exe /flushdns | Out-Null }
 }
 
 function Read-DomainList([string]$Path) {
@@ -547,7 +638,7 @@ function Write-HostsFile([string]$Text) {
     $wasReadOnly = $false
     if ($item -and $item.IsReadOnly) { $item.IsReadOnly = $false; $wasReadOnly = $true }
     try {
-        [System.IO.File]::WriteAllText($path, $Text, (Get-AnsiEncoding))
+        [System.IO.File]::WriteAllText($path, $Text, (Get-HostsEncoding $path))
     } finally {
         if ($wasReadOnly) { (Get-Item -LiteralPath $path).IsReadOnly = $true }
     }
@@ -557,7 +648,7 @@ function Set-HostsBlock {
     param([string[]]$Domains, [switch]$DryRun)
     $path = Get-HostsPath
     $text = ''
-    if (Test-Path -LiteralPath $path) { $text = [System.IO.File]::ReadAllText($path, (Get-AnsiEncoding)) }
+    if (Test-Path -LiteralPath $path) { $text = [System.IO.File]::ReadAllText($path, (Get-HostsEncoding $path)) }
     $text = Remove-MarkerBlock $text
     if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += "`r`n" }
     $lines = @($Script:YBH.HostsMarkerBegin, '# Added by yandex-browser-hardening. Removed by Restore.cmd.')
@@ -569,17 +660,6 @@ function Set-HostsBlock {
     & ipconfig.exe /flushdns | Out-Null
 }
 
-function Remove-HostsBlock {
-    $path = Get-HostsPath
-    if (-not (Test-Path -LiteralPath $path)) { return $false }
-    $text = [System.IO.File]::ReadAllText($path, (Get-AnsiEncoding))
-    $new = Remove-MarkerBlock $text
-    if ($new -eq $text) { return $false }
-    Write-HostsFile $new
-    & ipconfig.exe /flushdns | Out-Null
-    return $true
-}
-
 function Test-HostsBlockPresent {
     $path = Get-HostsPath
     if (-not (Test-Path -LiteralPath $path)) { return $false }
@@ -588,16 +668,171 @@ function Test-HostsBlockPresent {
 
 # ---------------------------------------------------------------- состояние / бэкапы
 
-function Save-State($State, [string]$Dir) {
-    $json = $State | ConvertTo-Json -Depth 6
-    [System.IO.File]::WriteAllText((Join-Path $Dir 'state.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
+function Assert-BackupPathTrusted([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    if ($full -notmatch '^[a-zA-Z]:\\') { throw "Требуется локальный путь: $Path" }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    while ($item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Ссылка в пути резервной копии: $($item.FullName)" }
+        $acl = Get-Acl -LiteralPath $item.FullName
+        if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
+            throw "Владелец пути резервной копии не является системным администратором: $($item.FullName)"
+        }
+        # В ProgramData пользователи могут создавать свои папки. Удалять или
+        # подменять уже созданные администратором файлы и каталоги они не должны.
+        $rights = [Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+        if ($item -isnot [IO.DirectoryInfo]) { $rights = $rights -bor [Security.AccessControl.FileSystemRights]::Write }
+        foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($ace.AccessControlType -eq 'Allow' -and -not ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($ace.FileSystemRights -band $rights) -and $trusted -notcontains $ace.IdentityReference.Value) {
+                throw "Посторонняя учётная запись может изменить резервную копию: $($item.FullName)"
+            }
+        }
+        if ($item -is [IO.DirectoryInfo]) { $item = $item.Parent } else { $item = $item.Directory }
+    }
 }
 
-function Get-LatestBackupDir {
+function New-BackupDirectory([string]$Path) {
+    Assert-BackupPathTrusted (Split-Path -Parent $Path)
+    if (-not [IO.Directory]::Exists($Path)) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)')
+        $dir = [IO.DirectoryInfo]::new($Path)
+        if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::Create($dir, $acl) }
+        else { $dir.Create($acl) }
+    }
+    Assert-BackupPathTrusted $Path
+}
+
+function Save-State($State, [string]$Dir) {
+    $json = $State | ConvertTo-Json -Depth 6
+    $dest = Join-Path $Dir 'state.json'
+    $temp = Join-Path $Dir ([guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($dest)) { [IO.File]::Replace($temp, $dest, [System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temp, $dest) }
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+function Restore-PolicySnapshot($State, [string]$Dir) {
+    $key = $Script:YBH.PolicyKey
+    $parent = Split-Path -Parent $key
+    $stageName = 'YBH-restore-' + [guid]::NewGuid().ToString('N')
+    $stage = Join-Path $parent $stageName
+    $scoped = $null -ne $State.ExpectedPolicies
+    $names = @()
+    if ($scoped) {
+        $names = @(@($State.ExpectedPolicies.name) + @($State.RemovedPolicies) | Select-Object -Unique)
+        foreach ($n in $names) {
+            if ($n -notmatch '^[a-zA-Z][a-zA-Z0-9]*$') { throw "Некорректное имя политики в копии: $n" }
+        }
+    }
+    try {
+        if ($State.PolicyKeyExisted) {
+            $file = Join-Path $Dir 'policies.reg'
+            Assert-BackupPathTrusted $file
+            if ($State.PolicyHash -and (Get-FileHash -LiteralPath $file).Hash -ne $State.PolicyHash) { throw 'Не совпала контрольная сумма policies.reg.' }
+            $lines = [IO.File]::ReadAllLines($file)
+            $root = (Get-Item -LiteralPath $parent).Name + '\' + (Split-Path -Leaf $key)
+            $stageReg = (Get-Item -LiteralPath $parent).Name + '\' + $stageName
+            if ($lines.Count -lt 3 -or $lines[0] -ne 'Windows Registry Editor Version 5.00' -or $lines -notcontains "[$root]") {
+                throw 'В policies.reg нет ожидаемого раздела политик.'
+            }
+            for ($i = 1; $i -lt $lines.Count; $i++) {
+                $line = $lines[$i]
+                if ($line.TrimStart().StartsWith('[')) {
+                    if ($line -notmatch ('^\[' + [regex]::Escape($root) + '(\\[^\]]*)?\]$')) { throw 'Неожиданный раздел в policies.reg.' }
+                    $lines[$i] = '[' + $stageReg + $Matches[1] + ']'
+                }
+            }
+            # Импортируем в отдельный раздел до изменения действующих политик.
+            $temp = Join-Path $Dir ($stageName + '.reg')
+            $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'Read')
+            try {
+                $writer = [IO.StreamWriter]::new($stream, [Text.Encoding]::Unicode)
+                foreach ($line in $lines) { $writer.WriteLine($line) }
+                $writer.Dispose()
+                $stream.Dispose()
+                $stream = [IO.File]::Open($temp, 'Open', 'Read', 'Read')
+                & reg.exe import $temp | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stage)) { throw 'Не удалось прочитать экспорт реестра.' }
+            } finally { $stream.Dispose(); [IO.File]::Delete($temp) }
+        }
+        if ($scoped) {
+            $original = Get-Item -LiteralPath $stage -ErrorAction SilentlyContinue
+            foreach ($n in $names) {
+                [void](Remove-PolicyEntry -Name $n)
+                if (-not $original) { continue }
+                if ($original.GetValueNames() -contains $n) {
+                    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key | Out-Null }
+                    $data = $original.GetValue($n, $null, 'DoNotExpandEnvironmentNames')
+                    New-ItemProperty -LiteralPath $key -Name $n -PropertyType $original.GetValueKind($n) -Value $data -Force | Out-Null
+                }
+                if ($original.GetSubKeyNames() -contains $n) {
+                    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key | Out-Null }
+                    Copy-Item -LiteralPath (Join-Path $stage $n) -Destination (Join-Path $key $n) -Recurse -ErrorAction Stop
+                }
+            }
+            $current = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+            if (-not $State.PolicyKeyExisted -and $current -and -not $current.SubKeyCount -and -not $current.ValueCount) {
+                Remove-Item -LiteralPath $key
+            }
+        } else {
+            # У v1.0.0 нет списка затронутых имён. Сохраняем текущую ветку до замены.
+            $savedName = $stageName + '-previous'
+            $saved = Join-Path $parent $savedName
+            if (Test-Path -LiteralPath $key) { Rename-Item -LiteralPath $key -NewName $savedName -ErrorAction Stop }
+            try {
+                if ($State.PolicyKeyExisted) { Rename-Item -LiteralPath $stage -NewName (Split-Path -Leaf $key) -ErrorAction Stop }
+            } catch {
+                if (Test-Path -LiteralPath $saved) { Rename-Item -LiteralPath $saved -NewName (Split-Path -Leaf $key) }
+                throw
+            }
+            if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved -Recurse -Force }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    }
+}
+
+function Get-HardeningDrift($State) {
+    $messages = @()
+    $mismatch = @()
+    if ($State.Outcome -eq 'Restored') {
+        return [pscustomobject]@{ Messages = @(); Mismatch = @(); Version = ''; Active = $false }
+    }
+    if ($State.Outcome -ne 'Applied' -or -not $State.ExpectedPolicies) {
+        $messages += 'Нет завершённого снимка политик версии 1.1. Проверьте Status.cmd и результат последнего применения Harden.cmd.'
+    } else {
+        foreach ($entry in $State.ExpectedPolicies) {
+            if (-not (Test-RegistryPolicy $entry.name $entry.type $entry.value)) { $mismatch += $entry.name }
+        }
+        foreach ($name in $State.RemovedPolicies) {
+            if ($null -ne (Get-PolicyEntry $name)) { $mismatch += $name }
+        }
+        if ($mismatch.Count) {
+            $messages += "Изменились политики ($($mismatch.Count)): $($mismatch -join ', '). Для возврата настроек запустите Harden.cmd."
+        }
+    }
+    $install = Get-YandexInstallations | Sort-Object Version -Descending | Select-Object -First 1
+    $version = [string]$install.Version
+    if ($State.Outcome -eq 'Applied' -and $version -and $version -ne $State.BrowserVersion) {
+        $messages += "Версия браузера изменилась ($($State.BrowserVersion) → $version). Проверьте статус политик в browser://policy."
+        if ($State.CertMode -eq 'Constrained') { $messages += 'Повторите SelfTest.cmd для ограничений НУЦ.' }
+    }
+    return [pscustomobject]@{ Messages = $messages; Mismatch = $mismatch; Version = $version; Active = $true }
+}
+
+function Get-LatestBackupDir([switch]$SkipRestored) {
     if (-not (Test-Path -LiteralPath $Script:YBH.BackupRoot)) { return $null }
-    $d = Get-ChildItem -LiteralPath $Script:YBH.BackupRoot -Directory |
+    $dirs = Get-ChildItem -LiteralPath $Script:YBH.BackupRoot -Directory |
         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'state.json') } |
-        Sort-Object -Property Name -Descending | Select-Object -First 1
-    if ($d) { return $d.FullName }
+        Sort-Object -Property Name -Descending
+    foreach ($d in $dirs) {
+        if ($SkipRestored -and (Read-JsonFile (Join-Path $d.FullName 'state.json')).Outcome -eq 'Restored') { continue }
+        return $d.FullName
+    }
     return $null
 }

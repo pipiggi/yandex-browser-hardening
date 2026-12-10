@@ -40,13 +40,49 @@ jobs:
           $r | Format-Table -AutoSize
           if ($r | Where-Object Severity -eq 'Error') { exit 1 }
 
+      - name: Regression tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\Regression.ps1
+
+      - name: Regression tests (PowerShell 7)
+        shell: pwsh
+        run: .\tests\Regression.ps1
+
       - name: Dry run (no changes)
         shell: powershell
         run: .\src\Harden-YandexBrowser.ps1 -DryRun -Unattended -CertMode Builtin
 
-      - name: Dry run with certificate constraints (offline, root only)
+      - name: Dry run with a distrusted root (offline)
         shell: powershell
         run: .\src\Harden-YandexBrowser.ps1 -DryRun -Unattended -CertMode Distrust -Offline
+
+      - name: Apply and restore on disposable Windows runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testConfig = Join-Path $env:RUNNER_TEMP 'ybh-integration-config'
+          Copy-Item config $testConfig -Recurse
+          $settingsPath = Join-Path $testConfig 'settings.json'
+          $s = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          $s.FakeMdm = 'No'
+          $s.Hosts.Enabled = $false
+          $s.Autorun.RemoveRunEntries = $false
+          $s.Autorun.DisableBrowserTasks = $false
+          $s | ConvertTo-Json -Depth 8 | Set-Content $settingsPath -Encoding UTF8
+          $key = 'HKLM:\SOFTWARE\Policies\YandexBrowser'
+          if (Test-Path $key) { throw 'Expected a clean runner' }
+          New-Item $key | Out-Null
+          New-ItemProperty $key -Name HomepageLocation -PropertyType String -Value 'about:version' | Out-Null
+          & powershell -NoProfile -ExecutionPolicy Bypass -File src\Harden-YandexBrowser.ps1 -ConfigDir $testConfig -CertMode Distrust -Offline -Unattended
+          if ($LASTEXITCODE) { throw 'Apply failed' }
+          if ((Get-ItemProperty $key).HomepageLocation -ne 'about:blank') { throw 'Missing home policy' }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File src\Watch-YandexBrowser.ps1 -Mode Check
+          if ($LASTEXITCODE) { throw 'Unexpected drift' }
+          New-ItemProperty $key -Name AfterApply -PropertyType String -Value 'keep' | Out-Null
+          & powershell -NoProfile -ExecutionPolicy Bypass -File src\Restore-YandexBrowser.ps1 -Unattended
+          if ($LASTEXITCODE) { throw 'Restore failed' }
+          $p = Get-ItemProperty $key
+          if ($p.HomepageLocation -ne 'about:version' -or $p.AfterApply -ne 'keep' -or $null -ne $p.YandexAliceAIDisable) { throw 'Rollback mismatch' }
 
       - name: Status
         shell: powershell

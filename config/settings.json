@@ -7,9 +7,10 @@
     "yandex-services": true,
     "yandex-id": true,
     "sync-only": true,
-    "protect-lookups": true,
+    "protect-lookups": false,
     "chromium-privacy": true,
     "network": true,
+    "start-page": true,
     "permissions": true,
     "background": true
   },
@@ -17,7 +18,7 @@
   "RussianCA": {
     "_modes": "Constrained — доверять НУЦ Минцифры только в зонах из PermittedDnsNames; Builtin — оставить как в Яндексе; Distrust — не доверять НУЦ совсем",
     "DefaultMode": "Constrained",
-    "FallbackMode": "Builtin",
+    "FallbackMode": "Abort",
     "PermittedDnsNames": ["ru", "рф", "su"],
     "ExtraDnsNames": [],
     "BlockIpAddresses": true,
