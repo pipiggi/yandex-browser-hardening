@@ -3,6 +3,7 @@
 param([ValidateSet('Install', 'Remove', 'Notify', 'Check')][string]$Mode = 'Install')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'YBH.Common.ps1')
+. (Join-Path $PSScriptRoot 'YBH.NewTab.ps1')
 
 $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $name = "YandexBrowserHardening-Check-$userSid"
@@ -14,7 +15,7 @@ if ($Mode -in @('Install', 'Remove') -and (Test-IsAdmin)) { throw 'Запуст�
 if ($Mode -eq 'Remove') {
     $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
     if ($task) { Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false }
-    foreach ($file in @($lastNotice, $watchFile, (Join-Path $directory 'YBH.Common.ps1'))) {
+    foreach ($file in @($lastNotice, $watchFile, (Join-Path $directory 'YBH.Common.ps1'), (Join-Path $directory 'YBH.NewTab.ps1'))) {
         if ([IO.File]::Exists($file)) { Remove-Item -LiteralPath $file }
     }
     Write-Ok 'Уведомления отключены.'
@@ -23,7 +24,7 @@ if ($Mode -eq 'Remove') {
 $installing = $Mode -eq 'Install'
 if ($installing) {
     [IO.Directory]::CreateDirectory($directory) | Out-Null
-    foreach ($file in @('Watch-YandexBrowser.ps1', 'YBH.Common.ps1')) {
+    foreach ($file in @('YBH.Common.ps1', 'YBH.NewTab.ps1', 'Watch-YandexBrowser.ps1')) {
         $source = Join-Path $PSScriptRoot $file
         $dest = Join-Path $directory $file
         if ($source -ne $dest) { Copy-Item -LiteralPath $source -Destination $dest -Force }
@@ -41,14 +42,19 @@ if ($installing) {
 
 try {
     $backup = Get-LatestBackupDir -SkipRestored
-    if (-not $backup) { Write-Note 'Нет активного снимка для сравнения.'; return }
-    $state = Read-JsonFile (Join-Path $backup 'state.json')
-    $result = Get-HardeningDrift $state
-    $messages = @($result.Messages)
-    if ($Mode -eq 'Check' -and -not $messages.Count) {
-        if ($result.Active) { Write-Ok 'Значения реестра совпадают со снимком.' } else { Write-Note 'Харденинг откачен.' }
+    $messages = @()
+    if ($backup) {
+        $state = Read-JsonFile (Join-Path $backup 'state.json')
+        $result = Get-HardeningDrift $state
+        $messages = @($result.Messages)
+        if ($Mode -eq 'Check' -and -not $messages.Count) {
+            if ($result.Active) { Write-Ok 'Значения реестра совпадают со снимком.' } else { Write-Note 'Харденинг откачен.' }
+        }
+    } elseif ($Mode -eq 'Check') {
+        Write-Note 'Нет активного снимка системных политик.'
     }
 } catch { $messages = @("Не удалось проверить снимок. Откройте Status.cmd. $($_.Exception.Message)") }
+$messages += @(Get-NewTabDrift (Join-Path $env:LOCALAPPDATA 'Yandex\YandexBrowser\User Data'))
 foreach ($message in $messages) { Write-Warn $message }
 if ($Mode -ne 'Notify') { if ($messages.Count -and -not $installing) { exit 2 }; return }
 if (-not $messages.Count) {
