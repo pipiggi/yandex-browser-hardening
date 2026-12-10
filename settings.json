@@ -1,0 +1,71 @@
+{
+  "_readme": "Настройки yandex-browser-hardening. Описание каждого поля — в README.md, раздел «Настройка».",
+
+  "PolicyGroups": {
+    "telemetry": true,
+    "yandex-ai": true,
+    "yandex-services": true,
+    "yandex-id": true,
+    "sync-only": true,
+    "protect-lookups": true,
+    "chromium-privacy": true,
+    "network": true,
+    "permissions": true,
+    "background": true
+  },
+
+  "RussianCA": {
+    "_modes": "Constrained — доверять НУЦ Минцифры только в зонах из PermittedDnsNames; Builtin — оставить как в Яндексе; Distrust — не доверять НУЦ совсем",
+    "DefaultMode": "Constrained",
+    "FallbackMode": "Builtin",
+    "PermittedDnsNames": ["ru", "рф", "su"],
+    "ExtraDnsNames": [],
+    "BlockIpAddresses": true,
+    "TestUrl": "https://www.sberbank.ru/",
+    "Certificates": [
+      {
+        "name": "Russian Trusted Root CA",
+        "role": "root",
+        "file": "russian_trusted_root_ca.pem",
+        "sha256": "D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31",
+        "validTo": "2032-02-27",
+        "urls": [
+          "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
+        ]
+      },
+      {
+        "name": "Russian Trusted Sub CA (2022)",
+        "role": "sub",
+        "file": "russian_trusted_sub_ca.cer",
+        "sha256": "BB:BD:E2:10:3E:79:0B:99:9E:C6:2B:D0:3C:F6:25:A5:A2:E7:C3:16:E1:0A:FE:6A:49:0E:ED:EA:D8:B3:FD:9B",
+        "validTo": "2027-03-06",
+        "urls": [
+          "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
+        ]
+      },
+      {
+        "name": "Russian Trusted Sub CA (2024)",
+        "role": "sub",
+        "file": "russian_trusted_sub_ca_2024.cer",
+        "sha256": "21:55:78:50:36:C9:00:DB:B5:F1:BB:2A:15:69:C8:0C:55:59:5B:D6:BF:94:86:7A:29:BB:DD:BC:7D:88:A3:F2",
+        "validTo": "2029-07-19",
+        "urls": [
+          "https://gu-st.ru/content/lending/russian_trusted_sub_ca_2024_pem.crt",
+          "http://nuc-cdp.digital.gov.ru/cdp/subca_ssl_rsa2024.crt"
+        ]
+      }
+    ]
+  },
+
+  "FakeMdm": "Ask",
+
+  "Autorun": {
+    "RemoveRunEntries": true,
+    "DisableBrowserTasks": true
+  },
+
+  "Hosts": {
+    "Enabled": true,
+    "File": "hosts-block.txt"
+  }
+}

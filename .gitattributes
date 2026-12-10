@@ -1,0 +1,8 @@
+# Files are committed with exact bytes: .ps1 need UTF-8 BOM + CRLF for Windows PowerShell 5.1,
+# .cmd need CRLF for cmd.exe.
+*.ps1 -text
+*.cmd -text
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.pem text eol=lf

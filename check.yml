@@ -1,0 +1,53 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse scripts with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem -Path src -Filter *.ps1 | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Host "$($_.Extent.File):$($_.Extent.StartLineNumber) $($_.Message)" } }
+            $bytes = [System.IO.File]::ReadAllBytes($_.FullName)
+            if ($bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { $failed = $true; Write-Host "$($_.Name): missing UTF-8 BOM" }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Validate config JSON
+        shell: powershell
+        run: |
+          Get-ChildItem -Path config -Filter *.json | ForEach-Object {
+            [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json | Out-Null
+            Write-Host "OK $($_.Name)"
+          }
+
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $exclude = 'PSAvoidUsingWriteHost','PSUseShouldProcessForStateChangingFunctions','PSUseSingularNouns','PSUseBOMForUnicodeEncodedFile','PSAvoidUsingEmptyCatchBlock'
+          $r = Invoke-ScriptAnalyzer -Path src -Recurse -Severity Error,Warning -ExcludeRule $exclude
+          $r | Format-Table -AutoSize
+          if ($r | Where-Object Severity -eq 'Error') { exit 1 }
+
+      - name: Dry run (no changes)
+        shell: powershell
+        run: .\src\Harden-YandexBrowser.ps1 -DryRun -Unattended -CertMode Builtin
+
+      - name: Dry run with certificate constraints (offline, root only)
+        shell: powershell
+        run: .\src\Harden-YandexBrowser.ps1 -DryRun -Unattended -CertMode Distrust -Offline
+
+      - name: Status
+        shell: powershell
+        run: .\src\Harden-YandexBrowser.ps1 -Status

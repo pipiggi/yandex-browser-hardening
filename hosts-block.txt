@@ -1,0 +1,25 @@
+# Домены телеметрии и рекламных счётчиков Яндекса, блокируемые через файл hosts.
+# Блок действует на всю систему (все браузеры и программы), а не только на Яндекс Браузер.
+# Одна строка — один домен. Строки с # игнорируются.
+# Если что-то перестало работать, закомментируйте домен и запустите Harden.cmd ещё раз.
+
+# Яндекс Метрика и Вебвизор
+mc.yandex.ru
+mc.yandex.com
+mc.yandex.by
+mc.yandex.kz
+mc.yandex.ua
+mc.yandex.com.tr
+mc.webvisor.com
+mc.webvisor.org
+mc.admetrica.ru
+
+# AppMetrica (телеметрия приложений Яндекса)
+report.appmetrica.yandex.net
+startup.mobile.yandex.net
+redirect.appmetrica.yandex.com
+
+# Рекламная сеть Яндекса и AdFox
+an.yandex.ru
+yabs.yandex.ru
+ads.adfox.ru
