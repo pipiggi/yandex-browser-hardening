@@ -1,0 +1,86 @@
+﻿# Изолированные проверки для Windows PowerShell 5.1 и PowerShell 7.
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repo 'src\YBH.Common.ps1')
+function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+$id = [guid]::NewGuid().ToString('N')
+$fixture = Join-Path ([IO.Path]::GetTempPath()) "ybh-test-$id"
+$regRoot = "HKCU:\Software\YBH-Test-$id"
+$Script:YBH.PolicyKey = Join-Path $regRoot 'Policies'
+$Script:YBH.PolicyKeyReg = "HKCU\Software\YBH-Test-$id\Policies"
+New-Item -ItemType Directory -Path $fixture | Out-Null
+New-Item -Path $regRoot | Out-Null
+try {
+    $settings = Read-JsonFile (Join-Path $repo 'config/settings.json')
+    $certs = @(foreach ($spec in $settings.RussianCA.Certificates) {
+        $cert = Get-NucCertificate $spec @((Join-Path $repo 'certs')) -NoDownload
+        Assert ($null -ne $cert) "Missing pinned certificate $($spec.name)"
+        $cert
+    })
+    $constraint = New-ConstraintsPolicyJson @($certs[1], $certs[2]) @(ConvertTo-DnsConstraintNames @('ru','рф','su')) @('192.0.2.1/32')
+    $items = ConvertFrom-Json -InputObject $constraint
+    Assert ($items.Count -eq 2 -and $items[0].constraints.permitted_dns_names -contains 'xn--p1ai') 'Invalid constraints'
+    $root64 = [Convert]::ToBase64String($certs[0].RawData)
+    Set-PolicyEntry CADistrustedCertificates list @($root64)
+    Assert (Test-KnownCaPolicy CADistrustedCertificates $settings.RussianCA.Certificates) 'Known CA list rejected'
+    Set-PolicyEntry CADistrustedCertificates list @('foreign')
+    Assert (-not (Test-KnownCaPolicy CADistrustedCertificates $settings.RussianCA.Certificates)) 'Foreign CA list accepted'
+    [void](Remove-PolicyEntry CADistrustedCertificates)
+
+    Set-PolicyEntry Existing list @('original')
+    $file = Join-Path $fixture 'policies.reg'
+    Assert (Export-PolicyKey $file) 'Export failed'
+    $before = [pscustomobject]@{PolicyKeyExisted=$true; PolicyHash=(Get-FileHash $file).Hash; ExpectedPolicies=@(
+        [pscustomobject]@{name='Existing';type='list';value=@('modified','extra')},
+        [pscustomobject]@{name='Added';type='dword';value=1}); RemovedPolicies=@(); Outcome='Applied'; BrowserVersion='1.0'}
+    Set-PolicyEntry Existing list @('modified','extra')
+    Set-PolicyEntry Added dword 1
+    Set-PolicyEntry Unrelated string 'keep'
+    function Get-YandexInstallations { [pscustomobject]@{Version=[version]'1.1'} }
+    $check = Get-HardeningDrift $before
+    Assert ($check.Mismatch.Count -eq 0 -and $check.Messages.Count -eq 1) 'Version change confused with policy drift'
+    Set-PolicyEntry Added string '1'
+    Assert ((Get-HardeningDrift $before).Mismatch -contains 'Added') 'Wrong registry type accepted'
+    # Только эта синтетическая копия находится в пользовательской папке Temp.
+    function Assert-BackupPathTrusted([string]$Path) { Assert ($Path -eq $file) 'Unexpected backup path' }
+    Move-Item -LiteralPath $file -Destination ($file + '.hold')
+    $failed = $false
+    try { Restore-PolicySnapshot $before $fixture } catch { $failed = $true }
+    Assert ($failed -and (Get-PolicyEntry Added) -eq '1') 'Missing backup changed registry'
+    Move-Item -LiteralPath ($file + '.hold') -Destination $file
+    Restore-PolicySnapshot $before $fixture
+    Assert (Test-RegistryPolicy Existing list @('original')) 'Previous list was not restored'
+    Assert ($null -eq (Get-PolicyEntry Added) -and (Get-PolicyEntry Unrelated) -eq 'keep') 'Scoped rollback failed'
+    $legacy = [pscustomobject]@{PolicyKeyExisted=$true}
+    Restore-PolicySnapshot $legacy $fixture
+    Assert ((Test-RegistryPolicy Existing list @('original')) -and $null -eq (Get-PolicyEntry Unrelated)) 'Legacy rollback failed'
+    Save-State $before $fixture
+    $before.Outcome = 'Restored'
+    Save-State $before $fixture
+    Assert ((Read-JsonFile (Join-Path $fixture 'state.json')).Outcome -eq 'Restored') 'State update failed'
+
+    function Get-HostsPath { Join-Path $fixture 'hosts' }
+    function ipconfig.exe { }
+    $hostsFile = Get-HostsPath
+    $hostsBackup = Join-Path $fixture 'hosts.bak'
+    $encoding = [Text.UTF8Encoding]::new($true)
+    [IO.File]::WriteAllText($hostsFile, '# кириллица', $encoding)
+    Copy-Item $hostsFile $hostsBackup
+    Set-HostsBlock @('first.example')
+    Restore-HostsBlock $hostsBackup
+    Assert ((Get-FileHash $hostsFile).Hash -eq (Get-FileHash $hostsBackup).Hash) 'Hosts bytes changed'
+    Set-HostsBlock @('first.example')
+    Copy-Item $hostsFile $hostsBackup -Force
+    Set-HostsBlock @('second.example')
+    [IO.File]::AppendAllText($hostsFile, '# user edit', $encoding)
+    Restore-HostsBlock $hostsBackup
+    $restored = [IO.File]::ReadAllText($hostsFile)
+    Assert ($restored.Contains('first.example') -and -not $restored.Contains('second.example') -and $restored.Contains('# user edit')) 'Repeated hosts rollback failed'
+    Write-Host 'PASS: certificates, registry types, update alerts, scoped and legacy rollback, hosts, state.'
+} finally {
+    if ($regRoot -eq "HKCU:\Software\YBH-Test-$id") { Remove-Item -LiteralPath $regRoot -Recurse -Force }
+    $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    if ((Split-Path -Parent ([IO.Path]::GetFullPath($fixture))) -eq $parent -and (Split-Path -Leaf $fixture) -eq "ybh-test-$id") {
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
+}
