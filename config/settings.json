@@ -1,5 +1,5 @@
 {
-  "_readme": "Настройки yandex-browser-hardening. Описание каждого поля — в README.md, раздел «Настройка».",
+  "_readme": "Настройки yandex-browser-hardening. Описание каждого поля — в HELP.md, раздел «Настройка».",
 
   "PolicyGroups": {
     "telemetry": true,
@@ -11,6 +11,8 @@
     "chromium-privacy": true,
     "network": true,
     "start-page": true,
+    "default-browser-prompt": true,
+    "google-search": true,
     "permissions": true,
     "background": true
   },

@@ -137,6 +137,16 @@
     { "name": "HttpsUpgradesEnabled", "type": "dword", "value": 1, "group": "network", "source": "yandex-name", "domainOnly": false,
       "desc": "Автоматически переключать сайты на HTTPS" },
 
+    { "name": "DefaultBrowserSettingEnabled", "type": "dword", "value": 0, "group": "default-browser-prompt", "source": "yandex-doc", "domainOnly": false,
+      "desc": "Отключить проверку браузера по умолчанию при запуске и связанное с ней предложение" },
+
+    { "name": "DefaultSearchProviderEnabled", "type": "dword", "value": 1, "group": "google-search", "source": "yandex-doc", "domainOnly": true,
+      "desc": "Включить управляемый поиск в Умной строке (расширенная редакция для организаций)" },
+    { "name": "DefaultSearchProviderName", "type": "string", "value": "Google", "group": "google-search", "source": "yandex-doc", "domainOnly": true,
+      "desc": "Название поисковой системы по умолчанию" },
+    { "name": "DefaultSearchProviderSearchURL", "type": "string", "value": "https://www.google.com/search?q={searchTerms}", "group": "google-search", "source": "yandex-doc", "domainOnly": true,
+      "desc": "Отправлять поисковые запросы из Умной строки в Google" },
+
     { "name": "HomepageLocation", "type": "string", "value": "about:blank", "group": "start-page", "source": "yandex-doc", "domainOnly": true,
       "desc": "Пустая домашняя страница", "uiHint": "Проверьте домашнюю страницу в browser://policy. Вне домена можно запускать браузер ярлыком с аргументом about:blank." },
     { "name": "NewTabPageLocation", "type": "string", "value": "about:blank", "group": "start-page", "source": "yandex-doc", "domainOnly": true,

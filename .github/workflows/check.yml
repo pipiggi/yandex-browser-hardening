@@ -73,15 +73,20 @@ jobs:
           if (Test-Path $key) { throw 'Expected a clean runner' }
           New-Item $key | Out-Null
           New-ItemProperty $key -Name HomepageLocation -PropertyType String -Value 'about:version' | Out-Null
+          New-ItemProperty $key -Name DefaultSearchProviderSearchURL -PropertyType String -Value 'https://previous.example/?q={searchTerms}' | Out-Null
           & powershell -NoProfile -ExecutionPolicy Bypass -File src\Harden-YandexBrowser.ps1 -ConfigDir $testConfig -CertMode Distrust -Offline -Unattended
           if ($LASTEXITCODE) { throw 'Apply failed' }
           if ((Get-ItemProperty $key).HomepageLocation -ne 'about:blank') { throw 'Missing home policy' }
+          $p = Get-ItemProperty $key
+          if ($null -eq $p.DefaultBrowserSettingEnabled -or $p.DefaultBrowserSettingEnabled -ne 0) { throw 'Default browser prompt policy missing' }
+          if ($p.DefaultSearchProviderEnabled -ne 1 -or $p.DefaultSearchProviderName -cne 'Google' -or $p.DefaultSearchProviderSearchURL -cne 'https://www.google.com/search?q={searchTerms}') { throw 'Google search policy mismatch' }
           & powershell -NoProfile -ExecutionPolicy Bypass -File src\Watch-YandexBrowser.ps1 -Mode Check
           if ($LASTEXITCODE) { throw 'Unexpected drift' }
           New-ItemProperty $key -Name AfterApply -PropertyType String -Value 'keep' | Out-Null
           & powershell -NoProfile -ExecutionPolicy Bypass -File src\Restore-YandexBrowser.ps1 -Unattended
           if ($LASTEXITCODE) { throw 'Restore failed' }
           $p = Get-ItemProperty $key
+          if ($p.DefaultSearchProviderSearchURL -cne 'https://previous.example/?q={searchTerms}' -or $null -ne $p.DefaultSearchProviderName -or $null -ne $p.DefaultSearchProviderEnabled -or $null -ne $p.DefaultBrowserSettingEnabled) { throw 'Search or default browser prompt rollback mismatch' }
           if ($p.HomepageLocation -ne 'about:version' -or $p.AfterApply -ne 'keep' -or $null -ne $p.YandexAliceAIDisable) { throw 'Rollback mismatch' }
 
       - name: Status

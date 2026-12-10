@@ -2,7 +2,7 @@
 
 Файл сгенерирован из `config/policies.json`. Группы включаются и выключаются в `config/settings.json` → `PolicyGroups`.
 
-Источник значения: **док. Яндекса** — сверено с документацией Яндекс Браузера для организаций; **список Яндекса** — политика есть в официальном списке, значение выведено из названия; **Chromium** — стандартная политика Chromium, Яндекс может её игнорировать. **Домен** — на Windows вне домена/MDM браузер её не применит (см. README).
+Источник значения: **док. Яндекса** — сверено с документацией Яндекс Браузера для организаций; **список Яндекса** — политика есть в официальном списке, значение выведено из названия; **Chromium** — стандартная политика Chromium, Яндекс может её игнорировать. **Домен** — на Windows вне домена/MDM браузер её не применит (см. [справку](../HELP.md)).
 
 ## Телеметрия (`telemetry`)
 
@@ -106,6 +106,22 @@
 | `DnsOverHttpsTemplates` | `https://dns.quad9.net/dns-query` | Сервер DoH (Quad9). Замените на свой при желании | список Яндекса |  |
 | `HttpsOnlyMode` | `force_enabled` | Только HTTPS: предупреждение перед открытием HTTP-сайта | список Яндекса |  |
 | `HttpsUpgradesEnabled` | `1` | Автоматически переключать сайты на HTTPS | список Яндекса |  |
+
+## Предложение стать основным браузером (`default-browser-prompt`)
+
+| Политика | Значение | Что делает | Источник | Домен |
+|---|---|---|---|---|
+| `DefaultBrowserSettingEnabled` | `0` | Отключает проверку при запуске, которая вызывает предложение | [док. Яндекса](https://browser.yandex.ru/support/browser-corporate/ru/policy/default-browser-setting-enabled) |  |
+
+## Поиск Google (`google-search`)
+
+Яндекс документирует эту группу для расширенной редакции для организаций с управлением через домен или Консоль управления. Выбор Google в обычной редакции описан в [справке](../HELP.md#поиск-google).
+
+| Политика | Значение | Что делает | Источник | Домен |
+|---|---|---|---|---|
+| `DefaultSearchProviderEnabled` | `1` | Включает управляемый поиск по умолчанию | [док. Яндекса](https://browser.yandex.ru/support/browser-corporate/ru/policy/default-search-provider-enabled) | да |
+| `DefaultSearchProviderName` | `Google` | Задаёт отображаемое имя поисковой системы | [док. Яндекса](https://browser.yandex.ru/support/browser-corporate/ru/policy/default-search-provider-name) | да |
+| `DefaultSearchProviderSearchURL` | `https://www.google.com/search?q={searchTerms}` | Направляет запрос в Google | [док. Яндекса](https://browser.yandex.ru/support/browser-corporate/ru/policy/default-search-provider-search-url) | да |
 
 ## Стартовая страница (`start-page`)
 
