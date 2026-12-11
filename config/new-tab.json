@@ -1,10 +1,12 @@
 {
   "Clock": false,
-  "SearchBar": true,
+  "SearchBar": false,
   "Tiles": false,
   "AliceTools": false,
   "PromptSuggestions": false,
   "BrowserHints": false,
   "Feed": false,
-  "AdBanner": false
+  "AdBanner": false,
+  "HomeWhenEmpty": false,
+  "AskAliceButton": false
 }

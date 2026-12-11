@@ -44,11 +44,13 @@ param(
     [switch]$Offline,
     [switch]$SkipHosts,
     [switch]$PauseAtEnd,
-    [string]$ConfigDir
+    [string]$ConfigDir,
+    [guid]$StartupRequest = [guid]::Empty
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'YBH.Common.ps1')
+. (Join-Path $PSScriptRoot 'YBH.Startup.ps1')
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ConfigDir) { $ConfigDir = Join-Path $RepoRoot 'config' }
@@ -69,6 +71,7 @@ if (-not $DryRun -and -not $Status -and -not (Test-IsAdmin)) {
     Write-Host 'Нужны права администратора — перезапускаю с повышением прав...' -ForegroundColor Yellow
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
     foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+        if ($kv.Key -eq 'StartupRequest') { continue }
         if ($kv.Value -is [System.Management.Automation.SwitchParameter]) {
             if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
         } else {
@@ -76,11 +79,18 @@ if (-not $DryRun -and -not $Status -and -not (Test-IsAdmin)) {
             $argList += ('"{0}"' -f $kv.Value)
         }
     }
+    $ticket = [guid]::NewGuid()
+    $argList += @('-StartupRequest', $ticket.ToString())
     try {
         $child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -Verb RunAs -Wait -PassThru
     } catch {
         Write-Bad 'Не удалось получить права администратора. Запустите Harden.cmd правой кнопкой → «Запуск от имени администратора».'
         Exit-Script 1
+    }
+    if ($child.ExitCode -eq 10) {
+        Update-UserStartupLinks $ticket
+        Update-StartupProfiles $ticket $ConfigDir
+        exit 0
     }
     exit $child.ExitCode
 }
@@ -104,6 +114,11 @@ $groupsOn = @{}
 foreach ($p in $settings.PolicyGroups.PSObject.Properties) { $groupsOn[$p.Name] = [bool]$p.Value }
 
 $plan = @($policyDoc.policies | Where-Object { $groupsOn[[string]$_.group] })
+foreach ($policy in $plan | Where-Object { $_.group -eq 'start-page' }) {
+    if ($policy.type -eq 'list') {
+        $policy.value = @(foreach ($url in $policy.value) { if ($url -ceq '{BlankPageUrl}') { $BlankStartupUrl } else { $url } })
+    } elseif ($policy.value -ceq '{BlankPageUrl}') { $policy.value = $BlankStartupUrl }
+}
 if ($groupsOn['google-search'] -and -not $SelfTest) {
     Write-Note 'Политики поиска Google предназначены для управляемой расширенной редакции. В обычной версии выберите Google на browser://settings/searchEngines. Подробнее в Help.cmd.'
 }
@@ -418,6 +433,11 @@ if ($domainOnly.Count -gt 0 -and -not $managed) {
 # ---------------------------------------------------------------- 5. план
 
 Write-Step 'План'
+$startupLinks = @()
+if ($groupsOn['start-page']) {
+    $startupLinks = @(Get-StartupLinks Shared '')
+    Write-Note "Пустая страница при запуске. Общих ярлыков для изменения: $($startupLinks.Count)."
+}
 $byGroup = $plan | Group-Object -Property group
 foreach ($g in $byGroup) { Write-Note ('Группа {0,-18} политик: {1}' -f $g.Name, $g.Count) }
 Write-Note "Политики сертификатов: $(@($certPolicies).Count)"
@@ -477,12 +497,25 @@ $state = [ordered]@{
     ExpectedPolicies  = @(($plan + $certPolicies) | Select-Object name, type, value)
     RemovedPolicies   = @($removeNames)
     PolicyKeyExisted  = $false
+    BlankStartupLinks = $startupLinks
+    UserStartupTicket = $(if ($groupsOn['start-page'] -and $StartupRequest -ne [guid]::Empty) { $StartupRequest.ToString() })
     FakeMdmCreated    = $false
     HostsModified     = $false
     RunEntriesRemoved = @()
     TasksDisabled     = @()
 }
 $state.PolicyKeyExisted = Export-PolicyKey (Join-Path $backupDir 'policies.reg')
+if ($groupsOn['start-page']) {
+    $blankSource = Join-Path $RepoRoot 'assets\blank.html'
+    $state.BlankPageHash = (Get-FileHash -LiteralPath $blankSource).Hash
+    $state.BlankPageCreated = -not [IO.File]::Exists($BlankStartupFile)
+    if (-not $state.BlankPageCreated) {
+        Assert-BackupPathTrusted $BlankStartupFile
+        if ((Get-FileHash -LiteralPath $BlankStartupFile).Hash -ne $state.BlankPageHash) {
+            throw "Файл $BlankStartupFile уже существует и отличается от пустой страницы проекта."
+        }
+    }
+}
 if ($state.PolicyKeyExisted) { $state.PolicyHash = (Get-FileHash -LiteralPath (Join-Path $backupDir 'policies.reg')).Hash }
 $hostsPath = Get-HostsPath
 if (Test-Path -LiteralPath $hostsPath) { Copy-Item -LiteralPath $hostsPath -Destination (Join-Path $backupDir 'hosts.bak') -Force }
@@ -490,6 +523,10 @@ Save-State $state $backupDir
 Write-Ok "Сохранено в $backupDir"
 
 $errors = 0
+if ($state.BlankPageCreated) { [IO.File]::Copy($blankSource, $BlankStartupFile) }
+foreach ($link in $startupLinks) {
+    try { Set-StartupLinkArguments $link '' $BlankStartupArgs $backupDir } catch { $errors++; Write-Bad $_.Exception.Message }
+}
 
 # ---------------------------------------------------------------- 7. политики
 
@@ -597,4 +634,5 @@ Write-Host '   Watch.cmd включает уведомления о смене �
 Write-Host "   Откат всех изменений: Restore.cmd (бэкап: $backupDir)"
 
 try { Stop-Transcript | Out-Null } catch { }
+if (-not $errors -and $state.UserStartupTicket) { Exit-Script 10 }
 Exit-Script ([int]($errors -gt 0))

@@ -3,6 +3,7 @@
 *.ps1 -text
 *.cmd -text
 *.json text eol=lf
+assets/blank.html text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
 *.pem text eol=lf

@@ -12,11 +12,13 @@
 param(
     [string]$BackupPath,
     [switch]$Unattended,
-    [switch]$PauseAtEnd
+    [switch]$PauseAtEnd,
+    [switch]$ReportUserStartup
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'YBH.Common.ps1')
+. (Join-Path $PSScriptRoot 'YBH.Startup.ps1')
 
 function Exit-Script([int]$Code = 0) {
     if ($script:changeLock) { $script:changeLock.ReleaseMutex(); $script:changeLock.Dispose() }
@@ -28,13 +30,21 @@ if (-not (Test-IsAdmin)) {
     Write-Host 'Нужны права администратора — перезапускаю с повышением прав...' -ForegroundColor Yellow
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
     if ($PauseAtEnd) { $argList += '-PauseAtEnd' }
+    if (-not $BackupPath) { $BackupPath = Get-LatestBackupDir -SkipRestored }
     if ($BackupPath) { $argList += @('-BackupPath', ('"{0}"' -f $BackupPath)) }
+    if ($BackupPath) { $argList += '-ReportUserStartup' }
     if ($Unattended) { $argList += '-Unattended' }
     try {
         $child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -Verb RunAs -Wait -PassThru
     } catch {
         Write-Bad 'Не удалось получить права администратора.'
         Exit-Script 1
+    }
+    if ($child.ExitCode -eq 10) {
+        $snapshot = Read-JsonFile (Join-Path $BackupPath 'state.json')
+        Update-UserStartupLinks ([guid]$snapshot.UserStartupTicket) -Restore
+        Update-StartupProfiles ([guid]$snapshot.UserStartupTicket) -Restore
+        exit 0
     }
     exit $child.ExitCode
 }
@@ -52,7 +62,11 @@ $state = Read-JsonFile $statePath
 if ($state.Tool -ne 'yandex-browser-hardening' -or $state.Computer -ne $env:COMPUTERNAME -or $state.PolicyKeyExisted -isnot [bool]) {
     throw 'Неверный формат резервной копии или копия создана на другом компьютере.'
 }
-if ($state.Outcome -eq 'Restored') { Write-Note 'Эта копия уже восстановлена.'; Exit-Script 0 }
+if ($state.Outcome -eq 'Restored') {
+    Write-Note 'Эта копия уже восстановлена.'
+    if ($ReportUserStartup -and $state.UserStartupTicket) { Exit-Script 10 }
+    Exit-Script 0
+}
 Write-Host ''
 Write-Host "Откат из $BackupPath (создан $($state.Created), режим сертификатов $($state.CertMode))" -ForegroundColor White
 if (-not $Unattended) {
@@ -60,6 +74,9 @@ if (-not $Unattended) {
 }
 
 $errors = 0
+if (@($state.BlankStartupLinks | Where-Object { $_ }).Count) {
+    try { Restore-StartupLinks $state.BlankStartupLinks Shared $BackupPath } catch { $errors++; Write-Bad $_.Exception.Message }
+}
 
 Write-Step 'Политики браузера'
 try {
@@ -103,9 +120,16 @@ if ($state.HostsModified) {
 }
 
 if (-not $errors) {
+    if ($state.BlankPageCreated -and [IO.File]::Exists($BlankStartupFile)) {
+        Assert-BackupPathTrusted $BlankStartupFile
+        if ((Get-FileHash -LiteralPath $BlankStartupFile).Hash -eq $state.BlankPageHash) {
+            [IO.File]::Delete($BlankStartupFile)
+        } else { Write-Note 'Изменённый после применения файл blank.html сохранён.' }
+    }
     $state | Add-Member -NotePropertyName Outcome -NotePropertyValue 'Restored' -Force
     Save-State $state $BackupPath
 }
 Write-Step 'Готово'
 if ($errors -gt 0) { Write-Warn "Ошибок: $errors" } else { Write-Ok 'Изменения откачены. Перезапустите Яндекс Браузер.' }
+if (-not $errors -and $ReportUserStartup -and $state.UserStartupTicket) { Exit-Script 10 }
 Exit-Script ([int]($errors -gt 0))

@@ -8,6 +8,8 @@ $NewTabKeys = [ordered]@{
     BrowserHints      = 'ya.ntp.education.enabled'
     Feed              = 'ya.ntp.feed.enabled'
     AdBanner          = 'ya.ntp.ads_disabled'
+    HomeWhenEmpty     = 'session.restore_to_homepage_if_empty'
+    AskAliceButton    = 'neuro_question.enabled_by_user'
 }
 $NewTabStateFile = 'YBH-NewTab.v1.json'
 
@@ -32,9 +34,9 @@ function Read-NewTabDocument([string]$Path) {
     return ,$doc
 }
 
-function Get-NewTabValues([xml]$Document) {
+function Get-NewTabValues([xml]$Document, [string[]]$Keys = @($NewTabKeys.Keys)) {
     $values = [ordered]@{}
-    foreach ($key in $NewTabKeys.Keys) {
+    foreach ($key in $Keys) {
         $path = 'root/' + $NewTabKeys[$key].Replace('.', '/')
         $node = $Document.SelectSingleNode($path)
         $value = $null
@@ -94,10 +96,14 @@ function ConvertTo-NewTabBytes([xml]$Document) {
     } finally { $stream.Dispose() }
 }
 
-function Read-NewTabOptions($Options, [switch]$AllowMissingValue) {
+function Read-NewTabOptions($Options, [switch]$AllowMissingValue, [int]$Version = 3, [switch]$Config) {
     $values = [ordered]@{}
     foreach ($key in $NewTabKeys.Keys) {
         $prop = $Options.PSObject.Properties[$key]
+        if ($key -in @('HomeWhenEmpty','AskAliceButton') -and -not $prop) {
+            if (($key -eq 'HomeWhenEmpty' -and $Version -lt 2) -or ($key -eq 'AskAliceButton' -and $Version -lt 3)) { continue }
+            if ($Config) { $values[$key] = $false; continue }
+        }
         if (-not $prop -or ($prop.Value -isnot [bool] -and -not ($AllowMissingValue -and $null -eq $prop.Value))) {
             throw "Проверьте параметр $key в конфигурации или снимке."
         }
@@ -108,10 +114,10 @@ function Read-NewTabOptions($Options, [switch]$AllowMissingValue) {
 
 function Read-NewTabState([string]$Path) {
     $state = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
-    if ($state.Version -ne 1) { throw 'Неизвестный формат снимка новой вкладки.' }
+    if ($state.Version -notin @(1,2,3)) { throw 'Неизвестный формат снимка новой вкладки.' }
     return @{
-        Original = Read-NewTabOptions $state.Original -AllowMissingValue
-        Expected = Read-NewTabOptions $state.Expected
+        Original = Read-NewTabOptions $state.Original -AllowMissingValue -Version $state.Version
+        Expected = Read-NewTabOptions $state.Expected -Version $state.Version
     }
 }
 
@@ -123,8 +129,58 @@ function Get-NewTabDrift([string]$Root) {
             $state = Read-NewTabState $snapshot
             $doc = Read-NewTabDocument (Join-Path $profile.FullName 'Preferences')
             $values = Get-NewTabValues $doc
-            $changed = @($NewTabKeys.Keys | Where-Object { $null -eq $values[$_] -or $values[$_] -ne $state.Expected[$_] })
+            $changed = @($state.Expected.Keys | Where-Object { $null -eq $values[$_] -or $values[$_] -ne $state.Expected[$_] })
             if ($changed.Count) { "Новая вкладка ($($profile.Name)). Изменились $($changed -join ', '). Откройте NewTab.cmd, если нужно вернуть выбранный вид." }
         } catch { "Не удалось проверить настройки новой вкладки ($($profile.Name)). $($_.Exception.Message)" }
+    }
+    try {
+        $status = Get-SharedBannerStatus $Root
+        if ($status -and $status.Drift) { 'Сброшена общая настройка рекламного баннера. Проверьте NewTab.cmd -Mode Status.' }
+    } catch { "Не удалось проверить общую настройку баннера. $($_.Exception.Message)" }
+}
+
+function Read-SharedBannerState([string]$Path) {
+    $state = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    if ($state.Version -ne 1 -or -not $state.PSObject.Properties['Original'] -or
+        ($null -ne $state.Original -and $state.Original -isnot [bool]) -or -not @($state.Profiles).Count) {
+        throw 'Повреждён снимок настройки баннера.'
+    }
+    foreach ($entry in $state.Profiles) {
+        if ($entry.Name -cnotmatch '^(Default|Profile [0-9]+)$' -or $entry.Show -isnot [bool]) { throw 'Некорректная запись профиля в снимке баннера.' }
+    }
+    return $state
+}
+
+function Get-SharedBannerStatus([string]$Root) {
+    $snapshot = Join-Path $Root 'YBH-Banner.v1.json'
+    if (-not [IO.File]::Exists($snapshot)) { return }
+    $state = Read-SharedBannerState $snapshot
+    $expected = @($state.Profiles)[-1].Show
+    $actual = (Get-NewTabValues (Read-NewTabDocument (Join-Path $Root 'Local State')) @('AdBanner')).AdBanner
+    [pscustomobject]@{Show=$actual; Expected=$expected; Drift=(-not [object]::Equals($actual,$expected))}
+}
+
+# Вызывается под общей блокировкой User Data. Последний применивший профиль
+# выбирает значение. При его откате возвращается выбор предыдущего профиля.
+function Set-SharedBanner([string]$Root, [string]$ProfileName, [bool]$Show, [switch]$Restore) {
+    $snapshot = Join-Path $Root 'YBH-Banner.v1.json'
+    $state = if ([IO.File]::Exists($snapshot)) { Read-SharedBannerState $snapshot }
+    if ($Restore -and (-not $state -or $ProfileName -notin @($state.Profiles.Name))) { return }
+    $path = Join-Path $Root 'Local State'
+    $doc = Read-NewTabDocument $path
+    $current = (Get-NewTabValues $doc @('AdBanner')).AdBanner
+    $original = if ($state) { $state.Original } else { $current }
+    $entries = @($state.Profiles | Where-Object { $_ -and $_.Name -ne $ProfileName })
+    if (-not $Restore) { $entries += [pscustomobject]@{Name=$ProfileName; Show=$Show} }
+    $target = if ($entries.Count) { $entries[-1].Show } else { $original }
+    $json = [ordered]@{Version=1; Original=$original; Profiles=$entries} | ConvertTo-Json -Depth 4
+    if (-not $Restore) { Save-NewTabFile $snapshot ([Text.Encoding]::UTF8.GetBytes($json)) }
+    if (-not [object]::Equals($target,$current)) {
+        Set-NewTabValue $doc AdBanner $target
+        Save-NewTabFile $path (ConvertTo-NewTabBytes $doc)
+    }
+    if ($Restore) {
+        if ($entries.Count) { Save-NewTabFile $snapshot ([Text.Encoding]::UTF8.GetBytes($json)) }
+        else { [IO.File]::Delete($snapshot) }
     }
 }

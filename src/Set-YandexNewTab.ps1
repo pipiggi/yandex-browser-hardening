@@ -40,11 +40,12 @@ try {
         if (-not $modes.ContainsKey($choice)) { throw 'Некорректный номер действия.' }
         $Mode = $modes[$choice]
         if ($Mode -eq 'Custom') {
-            $custom = Read-NewTabOptions ([IO.File]::ReadAllText($ConfigFile) | ConvertFrom-Json)
+            $custom = Read-NewTabOptions ([IO.File]::ReadAllText($ConfigFile) | ConvertFrom-Json) -Config
             $saved = Get-NewTabValues (Read-NewTabDocument $prefs)
             $keys = @($NewTabKeys.Keys)
             $titles = @('Часы и дата','Поисковая строка','Табло с плитками','Инструменты Алисы',
-                'Подсказки запросов','Подсказки браузера','Лента','Рекламный баннер')
+                'Подсказки запросов','Подсказки браузера','Лента','Рекламный баннер','Открывать главную при запуске без вкладок',
+                'Кнопка «Спросить Алису AI» справа от адресной строки на сайтах')
             foreach ($key in $keys) { if ($null -ne $saved[$key]) { $custom[$key] = $saved[$key] } }
             do {
                 Write-Host 'Что показывать после применения'
@@ -54,7 +55,7 @@ try {
                 }
                 $choice = Read-Host 'Номер переключает элемент, Enter применяет набор, 0 отменяет'
                 if ($choice -eq '0') { return }
-                if ($choice -match '^[1-8]$') {
+                if ($choice -match '^[1-9][0-9]?$' -and [int]$choice -le $keys.Count) {
                     $key = $keys[[int]$choice - 1]
                     $custom[$key] = -not $custom[$key]
                 }
@@ -67,10 +68,12 @@ try {
         Write-Host "Профиль $Profile. Параметры в файле Preferences"
         foreach ($key in $values.Keys) {
             $display = if ($null -eq $values[$key]) { 'по умолчанию' } else { $values[$key] }
-            $expected = if ($state) { " (ожидалось $($state.Expected[$key]))" }
+            $expected = if ($state -and $state.Expected.Contains($key)) { " (ожидалось $($state.Expected[$key]))" }
             Write-Host "$key = $display$expected"
         }
-        if ($state -and @($values.Keys | Where-Object { $null -eq $values[$_] -or $values[$_] -ne $state.Expected[$_] }).Count) { exit 2 }
+        $banner = Get-SharedBannerStatus $UserDataDir
+        if ($banner) { Write-Host "Общий рекламный баннер (Local State) = $($banner.Show) (ожидалось $($banner.Expected))" }
+        if ($banner.Drift -or ($state -and @($state.Expected.Keys | Where-Object { $null -eq $values[$_] -or $values[$_] -ne $state.Expected[$_] }).Count)) { exit 2 }
         return
     }
     # Windows-версия браузера удерживает этот файл до закрытия всех фоновых процессов.
@@ -85,20 +88,22 @@ try {
         $before = Get-NewTabValues $doc
         if ($Mode -eq 'Restore') { $target = $state.Original }
         elseif ($Mode -eq 'Custom' -and $custom) { $target = $custom }
-        elseif ($Mode -eq 'Custom') { $target = Read-NewTabOptions ([IO.File]::ReadAllText($ConfigFile) | ConvertFrom-Json) }
+        elseif ($Mode -eq 'Custom') { $target = Read-NewTabOptions ([IO.File]::ReadAllText($ConfigFile) | ConvertFrom-Json) -Config }
         else {
             $target = [ordered]@{}
             foreach ($key in $NewTabKeys.Keys) { $target[$key] = ($Mode -eq 'Search' -and $key -eq 'SearchBar') }
         }
-        $changed = @($NewTabKeys.Keys | Where-Object { -not [object]::Equals($before[$_], $target[$_]) })
+        $changed = @($target.Keys | Where-Object { -not [object]::Equals($before[$_], $target[$_]) })
         foreach ($key in $changed) { Set-NewTabValue $doc $key $target[$key] }
         if ($changed.Count) { $updatedBytes = ConvertTo-NewTabBytes $doc }
         if ($Mode -ne 'Restore') {
             $original = if ($state) { $state.Original } else { $before }
-            $json = [ordered]@{Version=1; Original=$original; Expected=$target} | ConvertTo-Json -Depth 4
+            foreach ($key in $target.Keys) { if (-not $original.Contains($key)) { $original[$key] = $before[$key] } }
+            $json = [ordered]@{Version=3; Original=$original; Expected=$target} | ConvertTo-Json -Depth 4
             Save-NewTabFile $snapshot ([Text.Encoding]::UTF8.GetBytes($json))
         }
         if ($changed.Count) { Save-NewTabFile $prefs $updatedBytes }
+        Set-SharedBanner $UserDataDir $Profile ([bool]$target.AdBanner) -Restore:($Mode -eq 'Restore')
         if ($Mode -eq 'Restore') { [IO.File]::Delete($snapshot) }
         Write-Host "Готово. Профиль $Profile, режим $Mode. Изменено параметров: $($changed.Count)."
     } finally { $guard.Dispose() }

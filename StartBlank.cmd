@@ -2,7 +2,7 @@
 setlocal
 for %%P in ("%ProgramFiles%\Yandex\YandexBrowser\Application\browser.exe" "%ProgramFiles(x86)%\Yandex\YandexBrowser\Application\browser.exe" "%LOCALAPPDATA%\Yandex\YandexBrowser\Application\browser.exe") do (
     if exist "%%~P" (
-        start "" "%%~P" --new-window about:blank
+        start "" "%%~P" --enable-features=TabloVisibleSetting,ShowNtpBannerSetting --new-window "%~dp0assets\blank.html"
         exit /b 0
     )
 )

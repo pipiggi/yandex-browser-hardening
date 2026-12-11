@@ -76,7 +76,10 @@ jobs:
           New-ItemProperty $key -Name DefaultSearchProviderSearchURL -PropertyType String -Value 'https://previous.example/?q={searchTerms}' | Out-Null
           & powershell -NoProfile -ExecutionPolicy Bypass -File src\Harden-YandexBrowser.ps1 -ConfigDir $testConfig -CertMode Distrust -Offline -Unattended
           if ($LASTEXITCODE) { throw 'Apply failed' }
-          if ((Get-ItemProperty $key).HomepageLocation -ne 'about:blank') { throw 'Missing home policy' }
+          $blank = Join-Path $env:ProgramData 'YandexBrowserHardening\blank.html'
+          $url = [uri]::new($blank).AbsoluteUri
+          if (-not (Test-Path -LiteralPath $blank) -or (Get-ItemProperty $key).HomepageLocation -ne $url) { throw 'Missing home page' }
+          if ((Get-ItemProperty $key).RestoreOnStartup -ne 4 -or (Get-ItemProperty "$key\RestoreOnStartupURLs").'1' -cne $url) { throw 'Missing blank startup page' }
           $p = Get-ItemProperty $key
           if ($null -eq $p.DefaultBrowserSettingEnabled -or $p.DefaultBrowserSettingEnabled -ne 0) { throw 'Default browser prompt policy missing' }
           if ($p.DefaultSearchProviderEnabled -ne 1 -or $p.DefaultSearchProviderName -cne 'Google' -or $p.DefaultSearchProviderSearchURL -cne 'https://www.google.com/search?q={searchTerms}') { throw 'Google search policy mismatch' }

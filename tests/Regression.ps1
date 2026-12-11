@@ -80,6 +80,8 @@ try {
     $data = Join-Path $fixture 'User Data'
     $profile = [IO.Directory]::CreateDirectory((Join-Path $data 'Default')).FullName
     $prefsPath = Join-Path $profile 'Preferences'
+    $localState = Join-Path $data 'Local State'
+    [IO.File]::WriteAllText($localState,'{"ya":{"ntp":{"ads_disabled":false}},"other":17}')
     $snapshot = Join-Path $profile $NewTabStateFile
     $initial = '{"ya":{"ntp":{"ads_disabled":false,"clock":{"enabled":true}}},"other":{"Key":"A","key":"B","id":9876543210987654321,"sp":"  ","empty":[]}}'
     [IO.File]::WriteAllText($prefsPath, $initial)
@@ -97,11 +99,21 @@ try {
     Invoke-NewTabCase Clean
     $values = Get-NewTabValues (Read-NewTabDocument $prefsPath)
     Assert (@($values.Values | Where-Object { $_ -isnot [bool] -or $_ }).Count -eq 0) 'Clean left an element on'
+    Assert (([IO.File]::ReadAllText($prefsPath)).Contains('"neuro_question":{"enabled_by_user":false}')) 'Ask Alice button was not switched off'
+    Assert (([IO.File]::ReadAllText($localState)).Contains('"ads_disabled":true')) 'Shared banner was not switched off'
+    Set-SharedBanner $data 'Profile 1' $true
+    Assert ((Get-SharedBannerStatus $data).Show) 'Second profile could not enable shared banner'
+    Set-SharedBanner $data 'Profile 1' $false -Restore
+    Assert ((Get-SharedBannerStatus $data).Show -eq $false) 'Previous profile banner selection lost'
+    [IO.File]::WriteAllText($localState,'{"ya":{"ntp":{"ads_disabled":false}},"other":17}')
+    Invoke-NewTabCase Status 2
+    Assert (@(Get-NewTabDrift $data).Count -eq 1) 'Shared banner drift missed'
     $hash = (Get-FileHash $prefsPath).Hash
     Invoke-NewTabCase Clean
     Assert ($hash -eq (Get-FileHash $prefsPath).Hash) 'Repeated apply changed preferences'
     Invoke-NewTabCase Search
     $raw = [IO.File]::ReadAllText($prefsPath)
+    Assert ($raw.Contains('"restore_to_homepage_if_empty":false')) 'Home page on empty session was not turned off'
     Assert ($raw.Contains('"ads_disabled":true') -and $raw.Contains('"smartbox":{"enabled":true}')) 'Search or ad inversion failed'
     Assert ($raw.Contains('"Key":"A","key":"B","id":9876543210987654321,"sp":"  ","empty":[]')) 'Unrelated JSON changed'
     [IO.File]::WriteAllText($prefsPath,$raw.Replace('"ads_disabled":true','"ads_disabled":false').Replace('"empty":[]','"empty":["later"]'))
@@ -110,6 +122,7 @@ try {
     $custom = Join-Path $fixture 'custom.json'
     $options = Get-Content -Raw -Encoding UTF8 (Join-Path $repo 'config/new-tab.json') | ConvertFrom-Json
     $options.Tiles = $true
+    $options.SearchBar = $true
     $options | ConvertTo-Json | Set-Content -Encoding UTF8 $custom
     Invoke-NewTabCase Custom 0 @('-ConfigFile',$custom)
     $values = Get-NewTabValues (Read-NewTabDocument $prefsPath)
@@ -120,9 +133,37 @@ try {
     Assert (@(Get-NewTabDrift $data).Count -eq 0) 'Invalid config changed state'
     Invoke-NewTabCase Restore
     $values = Get-NewTabValues (Read-NewTabDocument $prefsPath)
+    Assert ($null -eq $values.AskAliceButton -and ([IO.File]::ReadAllText($localState)).Contains('"ads_disabled":false') -and ([IO.File]::ReadAllText($localState)).Contains('"other":17') -and -not (Test-Path (Join-Path $data 'YBH-Banner.v1.json'))) 'Shared banner or Alice rollback failed'
     Assert ($values.Clock -and $values.AdBanner -and $null -eq $values.Tiles -and -not [IO.File]::Exists($snapshot)) 'Scoped new tab restore failed'
     Assert (([IO.File]::ReadAllText($prefsPath)).Contains('"empty":["later"]')) 'Restore lost subsequent edit'
-    Write-Host 'PASS: certificates, registry, update alerts, rollback, hosts, state and new tab profiles.'
+    # 1.3.0 never owned the startup checkbox. Capture its current value only on upgrade.
+    Invoke-NewTabCase Clean
+    $old = [IO.File]::ReadAllText($snapshot) | ConvertFrom-Json
+    $old.Version = 1
+    $old.Original.PSObject.Properties.Remove('HomeWhenEmpty')
+    $old.Expected.PSObject.Properties.Remove('HomeWhenEmpty')
+    $old.Original.PSObject.Properties.Remove('AskAliceButton')
+    $old.Expected.PSObject.Properties.Remove('AskAliceButton')
+    [IO.File]::WriteAllText($snapshot,($old | ConvertTo-Json -Depth 4))
+    [IO.File]::WriteAllText($prefsPath,([IO.File]::ReadAllText($prefsPath)).Replace('"restore_to_homepage_if_empty":false','"restore_to_homepage_if_empty":true'))
+    Invoke-NewTabCase Status
+    Invoke-NewTabCase Clean
+    Invoke-NewTabCase Restore
+    Assert ((Get-NewTabValues (Read-NewTabDocument $prefsPath)).HomeWhenEmpty -eq $true) 'Upgrade lost original checkbox'
+
+    . (Join-Path $repo 'src/YBH.Startup.ps1')
+    $shell = New-Object -ComObject WScript.Shell
+    $entry = [pscustomobject]@{Path=(Join-Path $fixture 'Example.lnk'); Target=$engine}
+    $lnk = $shell.CreateShortcut($entry.Path)
+    $lnk.TargetPath = $engine
+    $lnk.Description = 'retain'
+    $lnk.Save()
+    Set-StartupLinkArguments $entry '' $BlankStartupArgs $fixture
+    $updated = $shell.CreateShortcut($entry.Path)
+    Assert ($updated.Arguments -ceq ('--enable-features=TabloVisibleSetting,ShowNtpBannerSetting --new-window ' + [uri]::new($BlankStartupFile).AbsoluteUri) -and $updated.Description -ceq 'retain') 'Shortcut apply failed'
+    Set-StartupLinkArguments $entry $BlankStartupArgs '' $fixture
+    Assert ($shell.CreateShortcut($entry.Path).Arguments -ceq '') 'Shortcut restore failed'
+    Write-Host 'PASS: certificates, registry, update alerts, rollback, hosts, profiles and startup shortcuts.'
 } finally {
     if ($regRoot -eq "HKCU:\Software\YBH-Test-$id") { Remove-Item -LiteralPath $regRoot -Recurse -Force }
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
