@@ -160,6 +160,27 @@ function Get-SharedBannerStatus([string]$Root) {
     [pscustomobject]@{Show=$actual; Expected=$expected; Drift=(-not [object]::Equals($actual,$expected))}
 }
 
+function Restore-AllNewTabProfiles([string]$Root) {
+    $engine = (Get-Process -Id $PID).Path
+    foreach ($profile in Get-NewTabProfiles $Root) {
+        if (-not [IO.File]::Exists((Join-Path $profile.FullName $NewTabStateFile))) { continue }
+        & $engine -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Set-YandexNewTab.ps1') -Mode Restore -UserDataDir $Root -Profile $profile.Name
+        if ($LASTEXITCODE) { throw "Не удалось восстановить профиль $($profile.Name)." }
+    }
+    # Удалённый в браузере профиль может по-прежнему владеть общим переключателем.
+    $banner = Join-Path $Root 'YBH-Banner.v1.json'
+    if ([IO.File]::Exists($banner)) {
+        $guard = [IO.File]::Open((Join-Path $Root 'lockfile'), 'OpenOrCreate','ReadWrite','None')
+        try {
+            if ([IO.File]::Exists($banner)) {
+                foreach ($entry in (Read-SharedBannerState $banner).Profiles) {
+                    Set-SharedBanner $Root $entry.Name $false -Restore
+                }
+            }
+        } finally { $guard.Dispose() }
+    }
+}
+
 # Вызывается под общей блокировкой User Data. Последний применивший профиль
 # выбирает значение. При его откате возвращается выбор предыдущего профиля.
 function Set-SharedBanner([string]$Root, [string]$ProfileName, [bool]$Show, [switch]$Restore) {

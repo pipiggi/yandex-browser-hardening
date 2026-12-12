@@ -86,8 +86,14 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File src\Watch-YandexBrowser.ps1 -Mode Check
           if ($LASTEXITCODE) { throw 'Unexpected drift' }
           New-ItemProperty $key -Name AfterApply -PropertyType String -Value 'keep' | Out-Null
-          & powershell -NoProfile -ExecutionPolicy Bypass -File src\Restore-YandexBrowser.ps1 -Unattended
-          if ($LASTEXITCODE) { throw 'Restore failed' }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File src\Harden-YandexBrowser.ps1 -ConfigDir $testConfig -CertMode Distrust -Offline -Unattended
+          if ($LASTEXITCODE) { throw 'Second apply failed' }
+          1..2 | ForEach-Object {
+            & .\RestoreAll.cmd -SystemOnly -Unattended
+            if ($LASTEXITCODE) { throw 'Full system restore failed' }
+          }
+          . .\src\YBH.Common.ps1
+          if ((Get-LatestBackupDir -SkipRestored) -or (Test-Path $blank)) { throw 'Incomplete full restore' }
           $p = Get-ItemProperty $key
           if ($p.DefaultSearchProviderSearchURL -cne 'https://previous.example/?q={searchTerms}' -or $null -ne $p.DefaultSearchProviderName -or $null -ne $p.DefaultSearchProviderEnabled -or $null -ne $p.DefaultBrowserSettingEnabled) { throw 'Search or default browser prompt rollback mismatch' }
           if ($p.HomepageLocation -ne 'about:version' -or $p.AfterApply -ne 'keep' -or $null -ne $p.YandexAliceAIDisable) { throw 'Rollback mismatch' }
