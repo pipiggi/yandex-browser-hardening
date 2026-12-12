@@ -58,6 +58,12 @@ try {
     $before.Outcome = 'Restored'
     Save-State $before $fixture
     Assert ((Read-JsonFile (Join-Path $fixture 'state.json')).Outcome -eq 'Restored') 'State update failed'
+    $legacyDir = [IO.Directory]::CreateDirectory((Join-Path $fixture 'legacy')).FullName
+    Protect-LegacyPolicyRollback $legacyDir $fixture
+    Set-PolicyEntry Later string 'keep'
+    $refused = $false
+    try { Protect-LegacyPolicyRollback $legacyDir $fixture } catch { $refused = $true }
+    Assert ($refused -and (Get-PolicyEntry Later) -ceq 'keep') 'Full legacy rollback missed registry drift'
 
     function Get-HostsPath { Join-Path $fixture 'hosts' }
     function ipconfig.exe { }
@@ -69,6 +75,10 @@ try {
     Set-HostsBlock @('first.example')
     Restore-HostsBlock $hostsBackup
     Assert ((Get-FileHash $hostsFile).Hash -eq (Get-FileHash $hostsBackup).Hash) 'Hosts bytes changed'
+    [IO.File]::WriteAllText($hostsFile, '# кириллица', [Text.UTF8Encoding]::new($false))
+    Set-HostsBlock @('legacy.example')
+    Restore-HostsBlock $hostsBackup
+    Assert ((Get-FileHash $hostsFile).Hash -eq (Get-FileHash $hostsBackup).Hash) 'Legacy UTF-8 BOM was lost'
     Set-HostsBlock @('first.example')
     Copy-Item $hostsFile $hostsBackup -Force
     Set-HostsBlock @('second.example')
@@ -150,6 +160,16 @@ try {
     Invoke-NewTabCase Clean
     Invoke-NewTabCase Restore
     Assert ((Get-NewTabValues (Read-NewTabDocument $prefsPath)).HomeWhenEmpty -eq $true) 'Upgrade lost original checkbox'
+
+    Invoke-NewTabCase Clean
+    $second = [IO.Directory]::CreateDirectory((Join-Path $data 'Profile 1')).FullName
+    [IO.File]::WriteAllText((Join-Path $second 'Preferences'),$initial)
+    Invoke-NewTabCase Search 0 @('-Profile','Profile 1')
+    Set-SharedBanner $data 'Profile 2' $true
+    Restore-AllNewTabProfiles $data
+    Restore-AllNewTabProfiles $data
+    Assert (-not (Test-Path $snapshot) -and -not (Test-Path (Join-Path $second $NewTabStateFile)) -and -not (Test-Path (Join-Path $data 'YBH-Banner.v1.json'))) 'Incomplete full profile rollback'
+    Assert ((Get-NewTabValues (Read-NewTabDocument $localState) @('AdBanner')).AdBanner -and (Get-NewTabValues (Read-NewTabDocument (Join-Path $second 'Preferences'))).Clock) 'Original profile or shared banner state lost'
 
     . (Join-Path $repo 'src/YBH.Startup.ps1')
     $shell = New-Object -ComObject WScript.Shell

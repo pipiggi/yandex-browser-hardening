@@ -470,6 +470,39 @@ function Export-PolicyKey([string]$File) {
     return $true
 }
 
+# reg export может перечислить те же ключи и значения в другом порядке.
+# Многострочные значения сравниваем целиком, с учётом их раздела.
+function Get-PolicyExportRecords([string]$File) {
+    $records = [Collections.Generic.List[string]]::new()
+    foreach ($section in [regex]::Split([IO.File]::ReadAllText($File), '(?m)(?=^\[)')) {
+        $parts = [regex]::Split($section.TrimEnd([char]13,[char]10), '(?m)(?=^"|^@=)')
+        $header = $parts[0].TrimEnd([char]13,[char]10)
+        $records.Add($header)
+        for ($i = 1; $i -lt $parts.Count; $i++) {
+            $records.Add($header + [char]0 + $parts[$i].TrimEnd([char]13,[char]10))
+        }
+    }
+    $records.Sort([StringComparer]::Ordinal)
+    return [string]::Join([char]0, $records.ToArray())
+}
+
+function Protect-LegacyPolicyRollback([string]$Dir, [string]$NextBackup) {
+    $saved = Join-Path $Dir ('before-full-restore-' + [guid]::NewGuid().ToString('N') + '.reg')
+    $exists = Export-PolicyKey $saved
+    if ($exists) { Write-Note "Текущие политики перед откатом 1.0.0 сохранены в $saved" }
+    if (-not $NextBackup) { return }
+    $state = Read-JsonFile (Join-Path $NextBackup 'state.json')
+    if ($state.PolicyKeyExisted -and -not $state.PolicyHash) { return }
+    if ($exists -eq $state.PolicyKeyExisted) {
+        if (-not $exists) { return }
+        $reference = Join-Path $NextBackup 'policies.reg'
+        Assert-BackupPathTrusted $reference
+        if ((Get-FileHash -LiteralPath $reference).Hash -ne $state.PolicyHash) { throw 'Изменена контрольная копия политик.' }
+        if ([string]::Equals((Get-PolicyExportRecords $saved),(Get-PolicyExportRecords $reference),[StringComparison]::Ordinal)) { return }
+    }
+    throw 'Политики отличаются от снимка после применения версии 1.0.0. Перед заменой всего раздела проверьте различия. Подробности в Help.cmd, раздел «Откат».'
+}
+
 # ---------------------------------------------------------------- MDM-заглушка
 
 function Get-FakeMdmPaths {
@@ -613,8 +646,22 @@ function Restore-HostsBlock([string]$Backup) {
     $block = Get-MarkerBlock $current
     if ($block) { $next = $current.Replace($block, $oldBlock) }
     elseif ($oldBlock) { $next = $current.TrimEnd([char]13, [char]10) + [Environment]::NewLine + $oldBlock }
-    else { return }
+    else { $next = $current }
     if (-not $oldBlock -and $next -ceq ($before + [Environment]::NewLine)) { $next = $before }
+    # Старые версии могли снять UTF-8 BOM. Возвращаем его, только когда
+    # за пределами блока остались в точности исходные байты.
+    if ([IO.File]::Exists($Backup) -and [IO.File]::Exists($path) -and
+        (Get-HostsEncoding $Backup).CodePage -eq 65001 -and (Get-HostsEncoding $path).CodePage -eq 28591) {
+        $encoding = [Text.Encoding]::GetEncoding(28591)
+        $original = [IO.File]::ReadAllBytes($Backup)
+        $payload = $encoding.GetString($original, 3, $original.Length - 3)
+        if ([string]::Equals($next,$payload,[StringComparison]::Ordinal) -or
+            (-not $oldBlock -and [string]::Equals($next,($payload + [Environment]::NewLine),[StringComparison]::Ordinal))) {
+            Write-HostsFile -Bytes $original
+            if ($block -or $oldBlock) { & ipconfig.exe /flushdns | Out-Null }
+            return
+        }
+    }
     if ($next -cne $current) { Write-HostsFile $next; & ipconfig.exe /flushdns | Out-Null }
 }
 
@@ -632,13 +679,14 @@ function Read-DomainList([string]$Path) {
     return $out
 }
 
-function Write-HostsFile([string]$Text) {
+function Write-HostsFile([string]$Text, [byte[]]$Bytes) {
     $path = Get-HostsPath
     $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
     $wasReadOnly = $false
     if ($item -and $item.IsReadOnly) { $item.IsReadOnly = $false; $wasReadOnly = $true }
     try {
-        [System.IO.File]::WriteAllText($path, $Text, (Get-HostsEncoding $path))
+        if ($PSBoundParameters.ContainsKey('Bytes')) { [IO.File]::WriteAllBytes($path, $Bytes) }
+        else { [IO.File]::WriteAllText($path, $Text, (Get-HostsEncoding $path)) }
     } finally {
         if ($wasReadOnly) { (Get-Item -LiteralPath $path).IsReadOnly = $true }
     }
@@ -825,12 +873,15 @@ function Get-HardeningDrift($State) {
     return [pscustomobject]@{ Messages = $messages; Mismatch = $mismatch; Version = $version; Active = $true }
 }
 
-function Get-LatestBackupDir([switch]$SkipRestored) {
-    if (-not (Test-Path -LiteralPath $Script:YBH.BackupRoot)) { return $null }
-    $dirs = Get-ChildItem -LiteralPath $Script:YBH.BackupRoot -Directory |
+function Get-HardeningBackupDirs {
+    if (-not (Test-Path -LiteralPath $Script:YBH.BackupRoot)) { return }
+    Get-ChildItem -LiteralPath $Script:YBH.BackupRoot -Directory |
         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'state.json') } |
         Sort-Object -Property Name -Descending
-    foreach ($d in $dirs) {
+}
+
+function Get-LatestBackupDir([switch]$SkipRestored) {
+    foreach ($d in Get-HardeningBackupDirs) {
         if ($SkipRestored -and (Read-JsonFile (Join-Path $d.FullName 'state.json')).Outcome -eq 'Restored') { continue }
         return $d.FullName
     }
